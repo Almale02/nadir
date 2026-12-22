@@ -1,0 +1,46 @@
+# build output
+build/
+build-*/
+dist/
+CMakeCache.txt
+CMakeFiles/
+*.exe
+*.dll
+*.o
+*.obj
+*.a
+*.lib
+# recordings and decoded data
+*.cs8
+*.cu8
+*.cs16
+*.cf32
+*.iq
+*.wav
+*.cadu
+*.lrit
+*.hrit
+NadirStationDATA/
+FY2_DATA/
+NadirStation_DATA/
+MGAS_DATA/
+*.dmp
+work/
+# keys are never committed
+resources/gk2a/
+EncryptionKeyMessage.bin
+# editors / tools
+.vs/
+.vscode/
+.idea/
+*.user
+__pycache__/
+*.pyc
+*.bak*
+build_test_log*.txt
+*.log
+dp_test.txt
+
+# Demo videos
+docs/media/
+*.mp4
