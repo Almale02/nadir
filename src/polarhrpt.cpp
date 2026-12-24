@@ -153,7 +153,7 @@ void Imager::appendLine(const std::array<const std::uint16_t*, 6>& channels, dou
 }
 
 namespace {
-constexpr std::array<int, 3> displaySlots{0, 1, 4};
+constexpr std::array<int, 6> displaySlots{0, 1, 2, 3, 4, 5};
 
 // Only change isolated outliers. Prefer a single low-confidence bit flip
 // consistent with nearby counts. A median substitute is a display estimate.
@@ -192,9 +192,11 @@ int restorePixel(const std::uint16_t* p, int width, int weak, int span) {
 }
 
 void Imager::addMeteorLine(const std::array<const std::uint16_t*, 6>& channels, double unixTime,
-                           const std::array<std::vector<std::uint16_t>, 3>& weak, int syncErrors, bool gap) {
+                           const std::array<std::vector<std::uint16_t>, 6>& weak, int syncErrors, bool gap,
+                           std::vector<std::size_t> lineCaduBitOffsets) {
     std::lock_guard<std::mutex> lock(m_);
     appendLine(channels, unixTime);
+    lineCaduBits_.push_back(std::move(lineCaduBitOffsets));
     const std::size_t rows = times_.size();
     int uncertain = 0, replaced = 0;
     for (std::size_t k = 0; k < displaySlots.size(); ++k) {
@@ -218,7 +220,7 @@ void Imager::addMeteorLine(const std::array<const std::uint16_t*, 6>& channels, 
         // neighbours across a known break in the downlink.
         if (rows >= 3 && !gap && !quality_.back().gap) {
             const auto offset = (rows - 2) * width_;
-            const double weakFraction = double(quality_.back().weakBits) / (30 * width_);
+            const double weakFraction = double(quality_.back().weakBits) / (60 * width_);
             const int span = weakFraction > 0.32 ? 5 : weakFraction > 0.26 ? 2 : 0;
             if (k == 0) quality_.back().replaced = 0;
             for (int x = 1; x < width_ - 1; ++x) {
@@ -234,6 +236,7 @@ void Imager::addMeteorLine(const std::array<const std::uint16_t*, 6>& channels, 
     }
     quality_.push_back({syncErrors, uncertain, replaced, gap});
 }
+
 
 const std::vector<std::uint16_t>& Imager::displayCounts(int slot) const {
     for (std::size_t k = 0; k < displaySlots.size(); ++k)
@@ -355,13 +358,80 @@ QStringList Imager::save(const QString& dir, const QString& stem) const {
     QStringList written;
     if (times_.empty()) return written;
     QDir().mkpath(dir);
+
     if (!cadu_.empty()) {
+        std::vector<std::uint8_t> outCadu = cadu_;
+        if (!lineCaduBits_.empty() && cleaned_[0].size() == times_.size() * std::size_t(width_)) {
+            const std::size_t validRows = std::min(times_.size(), lineCaduBits_.size());
+
+            // 1. Write despeckled 10-bit pixels for all 6 MSU-MR channels.
+            for (std::size_t row = 0; row < validRows; ++row) {
+                const auto& bitMap = lineCaduBits_[row];
+                if (bitMap.size() < 11850 * 8) continue;
+                for (int c = 0; c < 6; ++c) {
+                    const auto& cleanCh = cleaned_[std::size_t(c)];
+                    for (int x = 0; x < width_; ++x) {
+                        const std::uint16_t val = std::min<std::uint16_t>(cleanCh[row * std::size_t(width_) + std::size_t(x)], 1023);
+                        const std::size_t lineBitBase = std::size_t(50 + (x / 4) * 30 + c * 5) * 8 + std::size_t(x % 4) * 10;
+                        for (int j = 0; j < 10; ++j) {
+                            const std::size_t caduBit = bitMap[lineBitBase + std::size_t(j)];
+                            const std::size_t byteIdx = caduBit / 8;
+                            const std::uint8_t mask = std::uint8_t(0x80u >> (caduBit % 8));
+                            if ((val >> (9 - j)) & 1u) outCadu[byteIdx] |= mask;
+                            else outCadu[byteIdx] &= ~mask;
+                        }
+                    }
+                }
+            }
+
+            // 2. Vertical 7-row median filter on the exact 12 x 10-bit calibration words
+            // at bytes 35..49 (15 bytes = 120 bits, starting at bit 35 * 8 = 280).
+            constexpr int kCalWords = 12;
+            constexpr std::size_t kCalStartBit = 35 * 8;
+            std::vector<std::array<std::uint16_t, kCalWords>> calWords(validRows);
+            for (std::size_t row = 0; row < validRows; ++row) {
+                const auto& bitMap = lineCaduBits_[row];
+                if (bitMap.size() < 11850 * 8) continue;
+                for (int w = 0; w < kCalWords; ++w) {
+                    std::uint16_t val = 0;
+                    for (int j = 0; j < 10; ++j) {
+                        const std::size_t caduBit = bitMap[kCalStartBit + std::size_t(w * 10 + j)];
+                        val = (val << 1) | ((outCadu[caduBit / 8] >> (7 - (caduBit % 8))) & 1u);
+                    }
+                    calWords[row][std::size_t(w)] = val;
+                }
+            }
+            for (std::size_t row = 0; row < validRows; ++row) {
+                const auto& bitMap = lineCaduBits_[row];
+                if (bitMap.size() < 11850 * 8) continue;
+                for (int w = 0; w < kCalWords; ++w) {
+                    std::array<std::uint16_t, 7> win{};
+                    int n = 0;
+                    for (int d = -3; d <= 3; ++d) {
+                        const long r = long(row) + d;
+                        if (r >= 0 && r < long(validRows) && lineCaduBits_[std::size_t(r)].size() >= 11850 * 8)
+                            win[std::size_t(n++)] = calWords[std::size_t(r)][std::size_t(w)];
+                    }
+                    std::nth_element(win.begin(), win.begin() + n / 2, win.begin() + n);
+                    const std::uint16_t med = win[std::size_t(n / 2)];
+                    for (int j = 0; j < 10; ++j) {
+                        const std::size_t caduBit = bitMap[kCalStartBit + std::size_t(w * 10 + j)];
+                        const std::size_t byteIdx = caduBit / 8;
+                        const std::uint8_t mask = std::uint8_t(0x80u >> (caduBit % 8));
+                        if ((med >> (9 - j)) & 1u) outCadu[byteIdx] |= mask;
+                        else outCadu[byteIdx] &= ~mask;
+                    }
+                }
+            }
+        }
         QSaveFile caduFile(QDir(dir).filePath(stem + QStringLiteral(".cadu")));
         if (caduFile.open(QIODevice::WriteOnly)) {
-            caduFile.write(reinterpret_cast<const char*>(cadu_.data()), qint64(cadu_.size()));
+            caduFile.write(reinterpret_cast<const char*>(outCadu.data()), qint64(outCadu.size()));
             caduFile.commit();
         }
     }
+
+
     const QStringList names = slotNames(instrument_);
     const std::size_t minLines = quality_.empty() ? std::max<std::size_t>(10, times_.size() / 20) : 0;
     auto present = [&](int s) { return present_[std::size_t(s)] > minLines; };
@@ -485,6 +555,7 @@ void MeteorDemod::configure(double sampleRate, double bitRate) {
     const double wn = 2.0 * bn / (zeta + 1.0 / (4.0 * zeta));
     kp_ = 2.0 * zeta * wn;
     ki_ = wn * wn;
+
     // A band-limited Manchester pulse. Smoothing the two half-bit rectangles
     // accounts for the rounded transitions observed in the 3 MS/s downlink.
     radius_ = int(std::ceil(0.85 * T_));
@@ -773,8 +844,10 @@ constexpr std::uint64_t kMsuSync = 0x0218A7A392DD9ABFull;
 constexpr std::size_t kLineBits = 11850 * 8;
 }
 
+
 void MsuMrReader::reset() {
     weakBits_.clear();
+    bitCaduPos_.clear();
     gap_ = false;
     bits_.clear();
     pos_ = 0;
@@ -794,6 +867,7 @@ int MsuMrReader::serial() const {
 }
 
 void MsuMrReader::feedFrame(const MeteorDeframer::Frame& frame, Imager& imager, const QDateTime& referenceUtc) {
+    const std::size_t caduFrameByteOffset = imager.caduSize();
     imager.addCadu(frame.bytes.data(), frame.bytes.size());
     if (referenceTime_ == 0.0) {
         const auto reference = referenceUtc.isValid() ? referenceUtc : QDateTime::currentDateTimeUtc();
@@ -802,6 +876,7 @@ void MsuMrReader::feedFrame(const MeteorDeframer::Frame& frame, Imager& imager, 
     if (frame.discontinuity) {
         gap_ = true;
         weakBits_.clear();
+        bitCaduPos_.clear();
         // A partial scan must not be joined to data from a later lock.
         bits_.clear();
         pos_ = 0;
@@ -816,6 +891,7 @@ void MsuMrReader::feedFrame(const MeteorDeframer::Frame& frame, Imager& imager, 
             for (int b = 7; b >= 0; --b) {
                 bits_.push_back((frame.bytes[index] >> b) & 1u);
                 weakBits_.push_back((frame.weak[index] >> b) & 1u);
+                bitCaduPos_.push_back((caduFrameByteOffset + index) * 8 + std::size_t(7 - b));
             }
         }
     auto syncErrors = [&](std::size_t at) {
@@ -862,11 +938,25 @@ void MsuMrReader::feedFrame(const MeteorDeframer::Frame& frame, Imager& imager, 
             misses_ = 0;
         }
         if (bits_.size() < pos_ + kLineBits + 64) break;
+        // const int errors = syncErrors(pos_);
+        // if (errors > 13 && !paired(pos_, errors)) {
+        //     // Marker damaged: keep the line only when the next marker is where it should be;
+        //     // otherwise the stream slipped (frames lost upstream) and the line is not whole.
+        //     if (++misses_ > 3 || syncErrors(pos_ + kLineBits) > 12) {
+        //         locked_ = false;
+        //         gap_ = true;
+        //         ++pos_;
+        //         continue;
+        //     }
+        // } else {
+        //     misses_ = 0;
+        // }
         const int errors = syncErrors(pos_);
-        if (errors > 13 && !paired(pos_, errors)) {
-            // Marker damaged: keep the line only when the next marker is where it should be;
+        const int relErrors = reliableErrors(pos_);
+        if (relErrors > 5 && errors > 13 && !paired(pos_, errors)) {
+            // Marker damaged even on reliable bits: keep the line only when the next marker is where it should be;
             // otherwise the stream slipped (frames lost upstream) and the line is not whole.
-            if (++misses_ > 3 || syncErrors(pos_ + kLineBits) > 12) {
+            if (++misses_ > 4 || (reliableErrors(pos_ + kLineBits) > 5 && syncErrors(pos_ + kLineBits) > 12)) {
                 locked_ = false;
                 gap_ = true;
                 ++pos_;
@@ -886,12 +976,13 @@ void MsuMrReader::feedFrame(const MeteorDeframer::Frame& frame, Imager& imager, 
         const std::size_t drop = pos_ - kLineBits / 4;
         bits_.erase(bits_.begin(), bits_.begin() + long(drop));
         weakBits_.erase(weakBits_.begin(), weakBits_.begin() + long(drop));
+        bitCaduPos_.erase(bitCaduPos_.begin(), bitCaduPos_.begin() + long(drop));
         pos_ -= drop;
     }
 }
 
 void MsuMrReader::takeLine(const std::vector<std::uint8_t>& b, Imager& imager, int syncErrors) {
-    std::array<std::vector<std::uint16_t>, 3> weak;
+    std::array<std::vector<std::uint16_t>, 6> weak;
     for (std::size_t k = 0; k < displaySlots.size(); ++k) {
         weak[k].resize(1572);
         for (int x = 0; x < 1572; ++x) {
@@ -922,11 +1013,13 @@ void MsuMrReader::takeLine(const std::vector<std::uint8_t>& b, Imager& imager, i
         const double sod = b[8] * 3600.0 + b[9] * 60.0 + b[10] + b[11] / 255.0 - 3 * 3600.0;
         t = std::round((referenceTime_ - sod) / 86400.0) * 86400.0 + sod;
     }
-    imager.addMeteorLine(slotPtr, t, weak, syncErrors, gap_);
+    std::vector<std::size_t> lineBits(bitCaduPos_.begin() + long(pos_), bitCaduPos_.begin() + long(pos_ + kLineBits));
+    imager.addMeteorLine(slotPtr, t, weak, syncErrors, gap_, std::move(lineBits));
     ++serialVotes_[std::size_t(b[12] >> 4)];
     lastTime_ = t;
     ++lines_;
 }
+
 
 // =============================================================================================
 // composeRgb

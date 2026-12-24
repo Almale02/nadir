@@ -73,9 +73,10 @@ public:
     Imager(QString instrument, int width);
     // One scan line; channels[c] is null when the instrument did not send slot c on this line.
     void addLine(const std::array<const std::uint16_t*, 6>& channels, double unixTime);
-    // Three display channels get separate, confidence-guided copies.
     void addMeteorLine(const std::array<const std::uint16_t*, 6>& channels, double unixTime,
-                       const std::array<std::vector<std::uint16_t>, 3>& weak, int syncErrors, bool gap);
+                    const std::array<std::vector<std::uint16_t>, 6>& weak, int syncErrors, bool gap,
+                    std::vector<std::size_t> lineCaduBitOffsets = {});
+    
     int lines() const;
     // Channel slot names as the user writes them in RGB formulas.
     static QStringList slotNames(const QString& instrument);
@@ -98,14 +99,33 @@ public:
         std::lock_guard<std::mutex> lock(m_);
         cadu_.insert(cadu_.end(), data, data + len);
     }
+    std::size_t caduSize() const {
+        std::lock_guard<std::mutex> lock(m_);
+        return cadu_.size();
+    }
     
 private:
+    // void appendLine(const std::array<const std::uint16_t*, 6>& channels, double unixTime);
+    // const std::vector<std::uint16_t>& displayCounts(int slot) const;
+    // QImage channel8(int slot, bool invert, bool clean = false) const;
+    // struct LineQuality { int syncErrors, weakBits, replaced; bool gap; };
+    // std::vector<LineQuality> quality_;
+    // std::array<std::vector<std::uint16_t>, 3> cleaned_, previousWeak_;
+    // QImage channel16(int slot) const;
+    // QString instrument_;
+    // int width_;
+    // mutable std::mutex m_;
+    // std::array<std::vector<std::uint16_t>, 6> data_;
+    // std::array<std::size_t, 6> present_{};
+    // std::vector<double> times_;
+    // std::vector<std::uint8_t> cadu_;
     void appendLine(const std::array<const std::uint16_t*, 6>& channels, double unixTime);
     const std::vector<std::uint16_t>& displayCounts(int slot) const;
     QImage channel8(int slot, bool invert, bool clean = false) const;
     struct LineQuality { int syncErrors, weakBits, replaced; bool gap; };
     std::vector<LineQuality> quality_;
-    std::array<std::vector<std::uint16_t>, 3> cleaned_, previousWeak_;
+    std::array<std::vector<std::uint16_t>, 6> cleaned_, previousWeak_;
+    std::vector<std::vector<std::size_t>> lineCaduBits_;
     QImage channel16(int slot) const;
     QString instrument_;
     int width_;
@@ -211,6 +231,7 @@ public:
 private:
     void takeLine(const std::vector<std::uint8_t>& line, Imager& imager, int syncErrors);
     std::vector<std::uint8_t> weakBits_;
+    std::vector<std::size_t> bitCaduPos_;
     bool gap_ = false;
     std::vector<std::uint8_t> bits_;   // unpacked stream, one bit per byte
     std::size_t pos_ = 0;
