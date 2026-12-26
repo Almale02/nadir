@@ -34,6 +34,7 @@
 #include <array>
 #include <complex>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -73,9 +74,14 @@ public:
     Imager(QString instrument, int width);
     // One scan line; channels[c] is null when the instrument did not send slot c on this line.
     void addLine(const std::array<const std::uint16_t*, 6>& channels, double unixTime);
+    struct CaduBitSpan {
+        std::size_t caduBit = 0;   // starting bit offset in Imager::cadu_
+        std::uint32_t lineBit = 0; // starting bit offset within the 94,800-bit MSU-MR line
+        std::uint32_t length = 0;  // contiguous bit count (<= 1904)
+    };
     void addMeteorLine(const std::array<const std::uint16_t*, 6>& channels, double unixTime,
-                    const std::array<std::vector<std::uint16_t>, 6>& weak, int syncErrors, bool gap,
-                    std::vector<std::size_t> lineCaduBitOffsets = {});
+                       const std::array<std::vector<std::uint16_t>, 6>& weak, int syncErrors, bool gap,
+                       const std::vector<CaduBitSpan>& lineCaduSpans = {});
     
     int lines() const;
     // Channel slot names as the user writes them in RGB formulas.
@@ -125,7 +131,13 @@ private:
     struct LineQuality { int syncErrors, weakBits, replaced; bool gap; };
     std::vector<LineQuality> quality_;
     std::array<std::vector<std::uint16_t>, 6> cleaned_, previousWeak_;
-    std::vector<std::vector<std::size_t>> lineCaduBits_;
+    struct LineSpanRange {
+        std::size_t offset = 0;
+        std::uint32_t count = 0;
+        std::uint32_t totalBits = 0;
+    };
+    std::vector<CaduBitSpan> caduSpans_;
+    std::vector<LineSpanRange> lineCaduSpans_;
     QImage channel16(int slot) const;
     QString instrument_;
     int width_;
@@ -231,7 +243,11 @@ public:
 private:
     void takeLine(const std::vector<std::uint8_t>& line, Imager& imager, int syncErrors);
     std::vector<std::uint8_t> weakBits_;
-    std::vector<std::size_t> bitCaduPos_;
+    struct StreamSpan {
+        std::size_t caduBit = 0;
+        std::uint32_t length = 0;
+    };
+    std::deque<StreamSpan> bitSpans_;
     bool gap_ = false;
     std::vector<std::uint8_t> bits_;   // unpacked stream, one bit per byte
     std::size_t pos_ = 0;
