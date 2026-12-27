@@ -198,6 +198,9 @@ private:
     double period_ = 4.5;
     double tKp_ = 0.0, tKi_ = 0.0;
     double yAvg_ = 1.0, yVar_ = 1.0;
+    double eOn_ = 1.0, eHalf_ = 0.5;
+    unsigned halfStep_ = 0;
+    int halfBad_ = 0;
     double lock_ = 0.0, snrDb_ = 0.0;
     bool acquiring_ = true;
     int acquisitions_ = 0;

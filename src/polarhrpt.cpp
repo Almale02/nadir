@@ -620,6 +620,10 @@ void MeteorDemod::reset() {
     period_ = T_;
     yAvg_ = 1.0;
     yVar_ = 1.0;
+    eOn_ = 1.0;
+    eHalf_ = 0.5;
+    halfStep_ = 0;
+    halfBad_ = 0;
     lock_ = 0.0;
     snrDb_ = 0.0;
     acquiring_ = true;
@@ -733,7 +737,8 @@ void MeteorDemod::runSamples(const std::complex<float>* x, std::size_t n, std::v
         return z;
     };
     const double delta = 0.12 * T_;
-    const double end = double(history_.size()) - radius_ - delta;
+    const double margin = std::max(delta, 0.55 * T_);
+    const double end = double(history_.size()) - radius_ - margin;
     if (next_ == 0.0) {
         double best = -1.0;
         for (int p = 0; p < 32; ++p) {
@@ -744,6 +749,10 @@ void MeteorDemod::runSamples(const std::complex<float>* x, std::size_t n, std::v
             if (score > best) { best = score; next_ = first; }
         }
         yAvg_ = std::max(1e-9, best / 4000.0);
+        eOn_ = yAvg_ * yAvg_;
+        eHalf_ = 0.5 * eOn_;
+        halfStep_ = 0;
+        halfBad_ = 0;
     }
     soft.reserve(soft.size() + std::size_t(n / T_) + 1);
     while (next_ < end) {
@@ -757,8 +766,26 @@ void MeteorDemod::runSamples(const std::complex<float>* x, std::size_t n, std::v
         // from near-zero decisions and impulsive interference.
         const double slope = matched(next_ + delta).real() - matched(next_ - delta).real();
         const double error = std::clamp(slope * gain * std::clamp(y * gain, -1.0, 1.0), -2.0, 2.0);
+        // Detect Manchester half-bit (+-0.5 T) false lock: on the true bit centre every bit has full
+        // energy while half a bit away only same-bit pairs do (~0.5x). When half-bit energy stays
+        // consistently higher than on-time energy, jump half a bit forward to snap back to true lock.
+        bool halfFlip = false;
+        if ((++halfStep_ & 3u) == 0u) {
+            const double yHalf = matched(next_ + 0.5 * period_).real();
+            eOn_ += 0.004 * (y * y - eOn_);
+            eHalf_ += 0.004 * (yHalf * yHalf - eHalf_);
+            if (eHalf_ > 1.25 * eOn_) {
+                if (++halfBad_ >= 128) {
+                    halfFlip = true;
+                    std::swap(eOn_, eHalf_);
+                    halfBad_ = 0;
+                }
+            } else {
+                halfBad_ = 0;
+            }
+        }
         period_ = std::clamp(period_ + tKi_ * error * T_, T_ * 0.999, T_ * 1.001);
-        next_ += period_ + tKp_ * error * T_;
+        next_ += period_ + tKp_ * error * T_ + (halfFlip ? 0.5 * period_ : 0.0);
         soft.push_back(float(y * gain));
         if (constellation && constellation->size() < 4096)
             constellation->emplace_back(float(y * gain), float(z.imag() * gain));
