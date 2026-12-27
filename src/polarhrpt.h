@@ -81,7 +81,8 @@ public:
     };
     void addMeteorLine(const std::array<const std::uint16_t*, 6>& channels, double unixTime,
                        const std::array<std::vector<std::uint16_t>, 6>& weak, int syncErrors, bool gap,
-                       const std::vector<CaduBitSpan>& lineCaduSpans = {});
+                       const std::vector<CaduBitSpan>& lineCaduSpans = {},
+                       const std::array<std::uint8_t, 50>& headerWeak = {});
     
     int lines() const;
     // Channel slot names as the user writes them in RGB formulas.
@@ -138,6 +139,7 @@ private:
     };
     std::vector<CaduBitSpan> caduSpans_;
     std::vector<LineSpanRange> lineCaduSpans_;
+    std::vector<std::array<std::uint8_t, 50>> headerWeak_;
     QImage channel16(int slot) const;
     QString instrument_;
     int width_;

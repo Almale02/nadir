@@ -193,13 +193,15 @@ int restorePixel(const std::uint16_t* p, int width, int weak, int span) {
 
 void Imager::addMeteorLine(const std::array<const std::uint16_t*, 6>& channels, double unixTime,
                            const std::array<std::vector<std::uint16_t>, 6>& weak, int syncErrors, bool gap,
-                           const std::vector<CaduBitSpan>& lineCaduSpans) {
+                           const std::vector<CaduBitSpan>& lineCaduSpans,
+                           const std::array<std::uint8_t, 50>& headerWeak) {
     std::lock_guard<std::mutex> lock(m_);
     appendLine(channels, unixTime);
     LineSpanRange range{caduSpans_.size(), std::uint32_t(lineCaduSpans.size()), 0};
     for (const auto& s : lineCaduSpans) range.totalBits += s.length;
     caduSpans_.insert(caduSpans_.end(), lineCaduSpans.begin(), lineCaduSpans.end());
     lineCaduSpans_.push_back(range);
+    headerWeak_.push_back(headerWeak);
     const std::size_t rows = times_.size();
     int uncertain = 0, replaced = 0;
     for (std::size_t k = 0; k < displaySlots.size(); ++k) {
@@ -410,46 +412,827 @@ QStringList Imager::save(const QString& dir, const QString& stem) const {
                 }
             }
 
-            // 2. Vertical 7-row median filter on the exact 12 x 10-bit calibration words
-            // at bytes 35..49 (15 bytes = 120 bits, starting at bit 35 * 8 = 280).
-            constexpr int kCalWords = 12;
-            constexpr std::size_t kCalStartBit = 35 * 8;
-            std::vector<std::array<std::uint16_t, kCalWords>> calWords(validRows);
-            for (std::size_t row = 0; row < validRows; ++row) {
-                if (lineCaduSpans_[row].totalBits < kMeteorLineBits) continue;
-                for (int w = 0; w < kCalWords; ++w) {
-                    std::uint16_t val = 0;
-                    for (int j = 0; j < 10; ++j) {
-                        val <<= 1;
-                        std::size_t caduBit = 0;
-                        if (resolveBit(row, kCalStartBit + std::size_t(w * 10 + j), caduBit) &&
-                            caduBit / 8 < outCadu.size()) {
-                            val |= (outCadu[caduBit / 8] >> (7 - (caduBit % 8))) & 1u;
-                        }
+            // 2. Soft-bit-guided header & calibration reconstruction (bytes 0..49).
+            auto readBits = [&](std::size_t row, std::size_t startLineBit, int nBits) -> std::uint64_t {
+                std::uint64_t val = 0;
+                for (int j = 0; j < nBits; ++j) {
+                    val <<= 1;
+                    std::size_t caduBit = 0;
+                    if (resolveBit(row, startLineBit + std::size_t(j), caduBit) &&
+                        caduBit / 8 < outCadu.size()) {
+                        val |= (outCadu[caduBit / 8] >> (7 - (caduBit % 8))) & 1u;
                     }
-                    calWords[row][std::size_t(w)] = val;
+                }
+                return val;
+            };
+            auto writeBits = [&](std::size_t row, std::size_t startLineBit, int nBits, std::uint64_t val) {
+                for (int j = 0; j < nBits; ++j) {
+                    std::size_t caduBit = 0;
+                    if (!resolveBit(row, startLineBit + std::size_t(j), caduBit)) continue;
+                    const std::size_t byteIdx = caduBit / 8;
+                    if (byteIdx >= outCadu.size()) continue;
+                    const std::uint8_t mask = std::uint8_t(0x80u >> (caduBit % 8));
+                    if ((val >> (nBits - 1 - j)) & 1u) outCadu[byteIdx] |= mask;
+                    else outCadu[byteIdx] &= ~mask;
+                }
+            };
+            auto readByte = [&](std::size_t row, std::size_t byteIdx) -> std::uint8_t {
+                return std::uint8_t(readBits(row, byteIdx * 8, 8));
+            };
+            auto writeByte = [&](std::size_t row, std::size_t byteIdx, std::uint8_t val) {
+                writeBits(row, byteIdx * 8, 8, val);
+            };
+            auto isWeakRange = [&](std::size_t row, std::size_t startLineBit, int nBits) -> bool {
+                if (row >= headerWeak_.size()) return false;
+                for (int j = 0; j < nBits; ++j) {
+                    const std::size_t bitPos = startLineBit + std::size_t(j);
+                    const std::size_t byteIdx = bitPos / 8;
+                    if (byteIdx >= 50) break;
+                    if ((headerWeak_[row][byteIdx] >> (7 - (bitPos % 8))) & 1u) return true;
+                }
+                return false;
+            };
+
+            std::vector<std::uint8_t> validRow(validRows, 0);
+            for (std::size_t row = 0; row < validRows; ++row)
+                validRow[row] = lineCaduSpans_[row].totalBits >= kMeteorLineBits ? 1u : 0u;
+
+            std::vector<std::pair<std::size_t, std::size_t>> segments;
+            {
+                std::size_t segStart = 0;
+                for (std::size_t row = 1; row < validRows; ++row) {
+                    if (row < quality_.size() && quality_[row].gap) {
+                        segments.emplace_back(segStart, row);
+                        segStart = row;
+                    }
+                }
+                if (validRows > 0) segments.emplace_back(segStart, validRows);
+            }
+
+            // 2A. Sync marker (bytes 0..7): exact constant so SatDump's deframer never drops weak lines.
+            constexpr std::uint64_t kMsuMrSync = 0x0218A7A392DD9ABFULL;
+            for (std::size_t row = 0; row < validRows; ++row) {
+                if (!validRow[row]) continue;
+                writeBits(row, 0, 64, kMsuMrSync);
+            }
+
+            // 2B. Instrument ID & primary/backup set (byte 12): pass-wide majority vote.
+            {
+                std::array<std::size_t, 256> cleanVotes{};
+                std::array<std::size_t, 256> allVotes{};
+                std::size_t cleanTotal = 0;
+                std::size_t allTotal = 0;
+                for (std::size_t row = 0; row < validRows; ++row) {
+                    if (!validRow[row]) continue;
+                    const std::uint8_t b12 = readByte(row, 12);
+                    ++allVotes[b12];
+                    ++allTotal;
+                    if (!isWeakRange(row, 12 * 8, 8)) {
+                        ++cleanVotes[b12];
+                        ++cleanTotal;
+                    }
+                }
+                if (allTotal > 0) {
+                    const auto& votes = cleanTotal > 0 ? cleanVotes : allVotes;
+                    const std::uint8_t bestB12 = std::uint8_t(
+                        std::distance(votes.begin(), std::max_element(votes.begin(), votes.end())));
+                    for (std::size_t row = 0; row < validRows; ++row) {
+                        if (!validRow[row]) continue;
+                        writeByte(row, 12, bestB12);
+                    }
                 }
             }
-            for (std::size_t row = 0; row < validRows; ++row) {
-                if (lineCaduSpans_[row].totalBits < kMeteorLineBits) continue;
-                for (int w = 0; w < kCalWords; ++w) {
-                    std::array<std::uint16_t, 7> win{};
-                    int n = 0;
-                    for (int d = -3; d <= 3; ++d) {
-                        const long r = long(row) + d;
-                        if (r >= 0 && r < long(validRows) && lineCaduSpans_[std::size_t(r)].totalBits >= kMeteorLineBits)
-                            win[std::size_t(n++)] = calWords[std::size_t(r)][std::size_t(w)];
+
+            // 2C. Line timestamps (bytes 8..11, Moscow HH:MM:SS + frac/255): per-segment monotonic clock fit.
+            {
+                std::vector<std::uint8_t> rawValid(validRows, 0);
+                std::vector<std::uint8_t> tsWeak(validRows, 0);
+                std::vector<double> rawSod(validRows, 0.0);
+                for (std::size_t row = 0; row < validRows; ++row) {
+                    if (!validRow[row]) continue;
+                    const std::uint8_t b8 = readByte(row, 8);
+                    const std::uint8_t b9 = readByte(row, 9);
+                    const std::uint8_t b10 = readByte(row, 10);
+                    const std::uint8_t b11 = readByte(row, 11);
+                    rawValid[row] = (b8 < 24 && b9 < 60 && b10 < 60) ? 1u : 0u;
+                    rawSod[row] = double(b8) * 3600.0 + double(b9) * 60.0 + double(b10) + double(b11) / 255.0;
+                    tsWeak[row] = isWeakRange(row, 8 * 8, 32) ? 1u : 0u;
+                }
+
+                std::vector<double> deltas;
+                for (const auto& [segStart, segEnd] : segments) {
+                    for (std::size_t r = segStart + 1; r < segEnd; ++r) {
+                        if (!rawValid[r] || !rawValid[r - 1] || tsWeak[r] || tsWeak[r - 1]) continue;
+                        double d = rawSod[r] - rawSod[r - 1];
+                        if (d < -43200.0) d += 86400.0;
+                        if (d >= 0.12 && d <= 0.19) deltas.push_back(d);
                     }
-                    std::nth_element(win.begin(), win.begin() + n / 2, win.begin() + n);
-                    const std::uint16_t med = win[std::size_t(n / 2)];
-                    for (int j = 0; j < 10; ++j) {
-                        std::size_t caduBit = 0;
-                        if (!resolveBit(row, kCalStartBit + std::size_t(w * 10 + j), caduBit)) continue;
-                        const std::size_t byteIdx = caduBit / 8;
-                        if (byteIdx >= outCadu.size()) continue;
-                        const std::uint8_t mask = std::uint8_t(0x80u >> (caduBit % 8));
-                        if ((med >> (9 - j)) & 1u) outCadu[byteIdx] |= mask;
-                        else outCadu[byteIdx] &= ~mask;
+                }
+                double dt = 0.15389;
+                if (deltas.size() >= 3) {
+                    std::nth_element(deltas.begin(), deltas.begin() + long(deltas.size() / 2), deltas.end());
+                    dt = deltas[deltas.size() / 2];
+                }
+
+                constexpr long long kDayTicks = 86400LL * 255LL;
+                auto writeTimestamp = [&](std::size_t r, double tOut, bool hasPrev, long long& prevTicks) -> double {
+                    long long totalTicks = std::llround(tOut * 255.0);
+                    if (hasPrev && totalTicks <= prevTicks)
+                        totalTicks = prevTicks + 1;
+                    const long long dayTicks = ((totalTicks % kDayTicks) + kDayTicks) % kDayTicks;
+                    const long long sec = dayTicks / 255;
+                    writeByte(r, 8, std::uint8_t(sec / 3600));
+                    writeByte(r, 9, std::uint8_t((sec % 3600) / 60));
+                    writeByte(r, 10, std::uint8_t(sec % 60));
+                    writeByte(r, 11, std::uint8_t(dayTicks % 255));
+                    prevTicks = totalTicks;
+                    return double(totalTicks) / 255.0;
+                };
+
+                struct SegClock {
+                    bool valid = false;
+                    double tStart = 0.0;
+                    double tEnd = 0.0;
+                };
+                std::vector<SegClock> segClock(segments.size());
+
+                bool hasGlobalOut = false;
+                double prevGlobalOut = 0.0;
+
+                for (std::size_t si = 0; si < segments.size(); ++si) {
+                    const auto [segStart, segEnd] = segments[si];
+                    std::vector<std::size_t> cleanRows;
+                    std::vector<std::size_t> allSegValid;
+                    for (std::size_t r = segStart; r < segEnd; ++r) {
+                        if (!rawValid[r]) continue;
+                        allSegValid.push_back(r);
+                        if (!tsWeak[r]) cleanRows.push_back(r);
+                    }
+                    if (allSegValid.empty()) continue;
+                    const auto& cands = cleanRows.size() >= 3 ? cleanRows : allSegValid;
+
+                    // Choose a reference time closest to the largest cluster modulo 86400 s.
+                    double tRef = rawSod[cands[0]];
+                    std::size_t bestCluster = 0;
+                    for (std::size_t i = 0; i < cands.size(); ++i) {
+                        std::size_t count = 0;
+                        const double ti = rawSod[cands[i]];
+                        for (std::size_t j = 0; j < cands.size(); ++j) {
+                            double diff = rawSod[cands[j]] - ti;
+                            while (diff > 43200.0) diff -= 86400.0;
+                            while (diff < -43200.0) diff += 86400.0;
+                            if (std::abs(diff) <= 1800.0) ++count;
+                        }
+                        if (count > bestCluster) {
+                            bestCluster = count;
+                            tRef = ti;
+                        }
+                    }
+
+                    std::vector<double> u(segEnd - segStart, 0.0);
+                    for (std::size_t r : allSegValid) {
+                        double v = rawSod[r];
+                        while (v - tRef > 43200.0) v -= 86400.0;
+                        while (v - tRef < -43200.0) v += 86400.0;
+                        u[r - segStart] = v;
+                    }
+
+                    std::vector<double> intercepts;
+                    intercepts.reserve(cands.size());
+                    for (std::size_t r : cands)
+                        intercepts.push_back(u[r - segStart] - double(r - segStart) * dt);
+                    std::nth_element(intercepts.begin(),
+                                     intercepts.begin() + long(intercepts.size() / 2),
+                                     intercepts.end());
+                    double t0 = intercepts[intercepts.size() / 2];
+                    double segDt = dt;
+
+                    // Refine (t0, segDt) with OLS on inliers.
+                    {
+                        double sumX = 0.0, sumY = 0.0, sumXX = 0.0, sumXY = 0.0;
+                        std::size_t nIn = 0;
+                        std::size_t minR = segEnd, maxR = segStart;
+                        for (std::size_t r : allSegValid) {
+                            const double x = double(r - segStart);
+                            const double y = u[r - segStart];
+                            if (std::abs(y - (t0 + x * dt)) <= 0.05) {
+                                sumX += x;
+                                sumY += y;
+                                sumXX += x * x;
+                                sumXY += x * y;
+                                ++nIn;
+                                minR = std::min(minR, r);
+                                maxR = std::max(maxR, r);
+                            }
+                        }
+                        if (nIn >= 10 && maxR >= minR && (maxR - minR) >= 20) {
+                            const double dn = double(nIn);
+                            const double denom = dn * sumXX - sumX * sumX;
+                            if (std::abs(denom) > 1e-9) {
+                                const double slope = (dn * sumXY - sumX * sumY) / denom;
+                                if (slope >= 0.150 && slope <= 0.158) {
+                                    segDt = slope;
+                                    t0 = (sumY - segDt * sumX) / dn;
+                                }
+                            }
+                        }
+                    }
+
+                    // Align segment timeline forward relative to previous segment when close.
+                    if (hasGlobalOut) {
+                        while (t0 - prevGlobalOut < -43200.0) {
+                            t0 += 86400.0;
+                            for (std::size_t r : allSegValid) u[r - segStart] += 86400.0;
+                        }
+                        while (t0 - prevGlobalOut > 43200.0) {
+                            t0 -= 86400.0;
+                            for (std::size_t r : allSegValid) u[r - segStart] -= 86400.0;
+                        }
+                    }
+
+                    bool hasPrevSegOut = false;
+                    double firstSegOut = 0.0;
+                    double prevSegOut = 0.0;
+                    long long prevSegTicks = 0;
+                    for (std::size_t r = segStart; r < segEnd; ++r) {
+                        if (!validRow[r]) continue;
+                        const double tFit = t0 + double(r - segStart) * segDt;
+                        const double ur = u[r - segStart];
+                        const bool keepRaw =
+                            rawValid[r] &&
+                            std::abs(ur - tFit) <= 0.05 &&
+                            (!tsWeak[r] || std::abs(ur - tFit) <= 0.015) &&
+                            (!hasPrevSegOut || ur > prevSegOut);
+                        if (keepRaw) {
+                            prevSegOut = ur;
+                            prevSegTicks = std::llround(ur * 255.0);
+                        } else {
+                            const double tOut = (!hasPrevSegOut || tFit > prevSegOut) ? tFit : (prevSegOut + segDt);
+                            prevSegOut = writeTimestamp(r, tOut, hasPrevSegOut, prevSegTicks);
+                        }
+                        if (!hasPrevSegOut) {
+                            firstSegOut = prevSegOut;
+                            hasPrevSegOut = true;
+                        }
+                    }
+                    if (hasPrevSegOut) {
+                        segClock[si] = {true, firstSegOut, prevSegOut};
+                        prevGlobalOut = prevSegOut;
+                        hasGlobalOut = true;
+                    }
+                }
+
+                // Fill segments that had zero valid raw timestamps using nearest clocked segments.
+                for (std::size_t si = 0; si < segments.size(); ++si) {
+                    if (segClock[si].valid) continue;
+                    const auto [segStart, segEnd] = segments[si];
+                    std::vector<std::size_t> segRows;
+                    for (std::size_t r = segStart; r < segEnd; ++r)
+                        if (validRow[r]) segRows.push_back(r);
+                    if (segRows.empty()) continue;
+
+                    std::size_t prevIdx = si;
+                    bool hasPrevIdx = false;
+                    while (prevIdx > 0) {
+                        --prevIdx;
+                        if (segClock[prevIdx].valid) {
+                            hasPrevIdx = true;
+                            break;
+                        }
+                    }
+                    std::size_t nextIdx = si + 1;
+                    bool hasNextIdx = false;
+                    while (nextIdx < segments.size()) {
+                        if (segClock[nextIdx].valid) {
+                            hasNextIdx = true;
+                            break;
+                        }
+                        ++nextIdx;
+                    }
+
+                    double tBegin = 0.0;
+                    double stepDt = dt;
+                    if (hasPrevIdx && hasNextIdx && segClock[nextIdx].tStart > segClock[prevIdx].tEnd) {
+                        const double avail = segClock[nextIdx].tStart - segClock[prevIdx].tEnd;
+                        if (avail > double(segRows.size() + 1) * dt) {
+                            tBegin = segClock[prevIdx].tEnd + dt;
+                            stepDt = dt;
+                        } else {
+                            stepDt = avail / double(segRows.size() + 1);
+                            tBegin = segClock[prevIdx].tEnd + stepDt;
+                        }
+                    } else if (hasPrevIdx) {
+                        tBegin = segClock[prevIdx].tEnd + dt;
+                        stepDt = dt;
+                    } else if (hasNextIdx) {
+                        tBegin = segClock[nextIdx].tStart - double(segRows.size()) * dt;
+                        stepDt = dt;
+                    } else {
+                        continue;
+                    }
+
+                    bool hasPrev = false;
+                    long long prevTicks = 0;
+                    for (std::size_t k = 0; k < segRows.size(); ++k) {
+                        writeTimestamp(segRows[k], tBegin + double(k) * stepDt, hasPrev, prevTicks);
+                        hasPrev = true;
+                    }
+                }
+            }
+
+            // 2D. Analog TLM blackbody temperatures (bytes 22..27, signed int8_t).
+            // Do NOT mutate byte 13: it is a cycling telemetry index (0x00..0x3C+) where
+            // Hamming-1 neighbors such as 0x1F carry different telemetry banks.
+            {
+                std::vector<std::size_t> analogRows;
+                for (std::size_t row = 0; row < validRows; ++row) {
+                    if (!validRow[row]) continue;
+                    if (readByte(row, 13) == 0x0F) analogRows.push_back(row);
+                }
+
+                if (analogRows.size() >= 3) {
+                    const std::size_t nAnalog = analogRows.size();
+                    constexpr std::size_t kTempRadius = 20;
+                    std::vector<std::int8_t> vals(nAnalog, 0);
+                    std::vector<std::uint8_t> clean(nAnalog, 0);
+                    std::vector<std::uint8_t> goodSync(nAnalog, 0);
+                    std::vector<double> smooth(nAnalog, 0.0);
+                    std::vector<std::uint8_t> anchored(nAnalog, 0);
+                    std::vector<int> buf;
+                    buf.reserve(std::max(nAnalog, 2 * kTempRadius + 1));
+
+                    for (std::size_t byteIdx = 22; byteIdx <= 27; ++byteIdx) {
+                        for (std::size_t i = 0; i < nAnalog; ++i) {
+                            const std::size_t r = analogRows[i];
+                            vals[i] = static_cast<std::int8_t>(readByte(r, byteIdx));
+                            clean[i] = (!isWeakRange(r, 13 * 8, 8) && !isWeakRange(r, byteIdx * 8, 8)) ? 1u : 0u;
+                            goodSync[i] = (r < quality_.size() && quality_[r].syncErrors <= 2) ? 1u : 0u;
+                        }
+
+                        // Pass-wide robust anchor.
+                        buf.clear();
+                        for (std::size_t i = 0; i < nAnalog; ++i)
+                            if (clean[i] && goodSync[i]) buf.push_back(int(vals[i]));
+                        if (buf.size() < 5) {
+                            buf.clear();
+                            for (std::size_t i = 0; i < nAnalog; ++i)
+                                if (clean[i]) buf.push_back(int(vals[i]));
+                        }
+                        if (buf.size() < 3) {
+                            buf.clear();
+                            for (std::size_t i = 0; i < nAnalog; ++i)
+                                buf.push_back(int(vals[i]));
+                        }
+                        std::nth_element(buf.begin(), buf.begin() + long(buf.size() / 2), buf.end());
+                        const int passMed = buf[buf.size() / 2];
+
+                        // Local smooth anchors gated within +-5 K (+-10 LSB) of passMed.
+                        for (std::size_t i = 0; i < nAnalog; ++i) {
+                            const std::size_t lo = i > kTempRadius ? i - kTempRadius : 0;
+                            const std::size_t hi = std::min(nAnalog, i + kTempRadius + 1);
+                            buf.clear();
+                            for (std::size_t j = lo; j < hi; ++j) {
+                                const int v = int(vals[j]);
+                                if (clean[j] && std::abs(v - passMed) <= 10) buf.push_back(v);
+                            }
+                            if (buf.size() < 3) {
+                                buf.clear();
+                                for (std::size_t j = lo; j < hi; ++j) {
+                                    const int v = int(vals[j]);
+                                    if (std::abs(v - passMed) <= 10) buf.push_back(v);
+                                }
+                            }
+                            if (buf.size() >= 3) {
+                                std::nth_element(buf.begin(), buf.begin() + long(buf.size() / 2), buf.end());
+                                const int m = buf[buf.size() / 2];
+                                double sum = 0.0;
+                                std::size_t cnt = 0;
+                                for (int v : buf) {
+                                    if (std::abs(v - m) <= 2) {
+                                        sum += double(v);
+                                        ++cnt;
+                                    }
+                                }
+                                smooth[i] = cnt > 0 ? (sum / double(cnt)) : double(m);
+                                anchored[i] = 1u;
+                            } else {
+                                anchored[i] = 0u;
+                            }
+                        }
+
+                        // Linear interpolation / nearest-anchor hold for unanchored rows.
+                        for (std::size_t i = 0; i < nAnalog; ++i) {
+                            if (anchored[i]) continue;
+                            std::size_t left = i;
+                            bool hasLeft = false;
+                            while (left > 0) {
+                                --left;
+                                if (anchored[left]) {
+                                    hasLeft = true;
+                                    break;
+                                }
+                            }
+                            std::size_t right = i + 1;
+                            bool hasRight = false;
+                            while (right < nAnalog) {
+                                if (anchored[right]) {
+                                    hasRight = true;
+                                    break;
+                                }
+                                ++right;
+                            }
+                            if (hasLeft && hasRight) {
+                                const double frac = double(i - left) / double(right - left);
+                                smooth[i] = smooth[left] + frac * (smooth[right] - smooth[left]);
+                            } else if (hasLeft) {
+                                smooth[i] = smooth[left];
+                            } else if (hasRight) {
+                                smooth[i] = smooth[right];
+                            } else {
+                                smooth[i] = double(passMed);
+                            }
+                        }
+
+                        for (std::size_t i = 0; i < nAnalog; ++i) {
+                            const int outVal = std::clamp(int(std::lround(smooth[i])), -128, 127);
+                            writeByte(analogRows[i], byteIdx, static_cast<std::uint8_t>(static_cast<std::int8_t>(outVal)));
+                        }
+                    }
+                }
+            }
+
+            // 2E. Cold & hot calibration views (bytes 35..49, 12 x 10-bit words):
+            // pass-wide clean anchor + gated wide clean local mean + interpolation + box smooth.
+            {
+                constexpr int kCalWords = 12;
+                constexpr std::size_t kCalStartBit = 35 * 8;
+                constexpr std::size_t kCalRadius = 150;
+                constexpr std::size_t kSmoothRadius = 15;
+                std::vector<std::size_t> validList;
+                validList.reserve(validRows);
+                std::vector<std::array<std::uint16_t, kCalWords>> calWords(validRows);
+                std::vector<std::array<std::uint8_t, kCalWords>> calWeak(validRows);
+                for (std::size_t row = 0; row < validRows; ++row) {
+                    if (!validRow[row]) continue;
+                    validList.push_back(row);
+                    for (int w = 0; w < kCalWords; ++w) {
+                        const std::size_t bitPos = kCalStartBit + std::size_t(w * 10);
+                        calWords[row][std::size_t(w)] = std::uint16_t(readBits(row, bitPos, 10));
+                        calWeak[row][std::size_t(w)] = isWeakRange(row, bitPos, 10) ? 1u : 0u;
+                    }
+                }
+
+                if (!validList.empty()) {
+                    const std::size_t m = validList.size();
+                    std::vector<double> smooth(m, 0.0);
+                    std::vector<double> finalVal(m, 0.0);
+                    std::vector<std::uint8_t> anchored(m, 0);
+                    std::vector<int> buf;
+                    buf.reserve(std::max(m, 2 * kCalRadius + 1));
+
+                    for (int w = 0; w < kCalWords; ++w) {
+                        const std::size_t ws = std::size_t(w);
+                        bool hasNonEdge = false;
+                        for (std::size_t r : validList) {
+                            const int v = int(calWords[r][ws]);
+                            if (v > 0 && v < 1023) {
+                                hasNonEdge = true;
+                                break;
+                            }
+                        }
+
+                        // Step A: pass-wide clean reference.
+                        buf.clear();
+                        for (std::size_t r : validList) {
+                            const int v = int(calWords[r][ws]);
+                            const bool goodSync = r < quality_.size() && quality_[r].syncErrors <= 2;
+                            if (!calWeak[r][ws] && goodSync && (!hasNonEdge || (v > 0 && v < 1023)))
+                                buf.push_back(v);
+                        }
+                        if (buf.size() < 20) {
+                            buf.clear();
+                            for (std::size_t r : validList) {
+                                const int v = int(calWords[r][ws]);
+                                if (!calWeak[r][ws] && (!hasNonEdge || (v > 0 && v < 1023)))
+                                    buf.push_back(v);
+                            }
+                        }
+                        if (buf.size() < 5) {
+                            buf.clear();
+                            for (std::size_t r : validList) {
+                                const int v = int(calWords[r][ws]);
+                                if (!hasNonEdge || (v > 0 && v < 1023))
+                                    buf.push_back(v);
+                            }
+                        }
+                        if (buf.empty()) {
+                            for (std::size_t r : validList)
+                                buf.push_back(int(calWords[r][ws]));
+                        }
+                        std::nth_element(buf.begin(), buf.begin() + long(buf.size() / 2), buf.end());
+                        const int passMed = buf[buf.size() / 2];
+
+                        // Step B: wide gated clean local mean (radius 150 -> ~46 s window).
+                        for (std::size_t i = 0; i < m; ++i) {
+                            const std::size_t lo = i > kCalRadius ? i - kCalRadius : 0;
+                            const std::size_t hi = std::min(m, i + kCalRadius + 1);
+                            buf.clear();
+                            for (std::size_t j = lo; j < hi; ++j) {
+                                const std::size_t r = validList[j];
+                                const int v = int(calWords[r][ws]);
+                                if (!calWeak[r][ws] && (!hasNonEdge || (v > 0 && v < 1023)) &&
+                                    std::abs(v - passMed) <= 40) {
+                                    buf.push_back(v);
+                                }
+                            }
+                            if (buf.size() >= 15) {
+                                std::nth_element(buf.begin(), buf.begin() + long(buf.size() / 2), buf.end());
+                                const int mi = buf[buf.size() / 2];
+                                double sum = 0.0;
+                                std::size_t cnt = 0;
+                                for (int v : buf) {
+                                    if (std::abs(v - mi) <= 4) {
+                                        sum += double(v);
+                                        ++cnt;
+                                    }
+                                }
+                                smooth[i] = cnt > 0 ? (sum / double(cnt)) : double(mi);
+                                anchored[i] = 1u;
+                            } else {
+                                anchored[i] = 0u;
+                            }
+                        }
+
+                        // Step C: linear interpolation and nearest-anchor hold for unanchored rows.
+                        for (std::size_t i = 0; i < m; ++i) {
+                            if (anchored[i]) continue;
+                            std::size_t left = i;
+                            bool hasLeft = false;
+                            while (left > 0) {
+                                --left;
+                                if (anchored[left]) {
+                                    hasLeft = true;
+                                    break;
+                                }
+                            }
+                            std::size_t right = i + 1;
+                            bool hasRight = false;
+                            while (right < m) {
+                                if (anchored[right]) {
+                                    hasRight = true;
+                                    break;
+                                }
+                                ++right;
+                            }
+                            if (hasLeft && hasRight) {
+                                const double frac = double(i - left) / double(right - left);
+                                smooth[i] = smooth[left] + frac * (smooth[right] - smooth[left]);
+                            } else if (hasLeft) {
+                                smooth[i] = smooth[left];
+                            } else if (hasRight) {
+                                smooth[i] = smooth[right];
+                            } else {
+                                smooth[i] = double(passMed);
+                            }
+                        }
+
+                        // Step D: gentle final box smooth (radius 15).
+                        for (std::size_t i = 0; i < m; ++i) {
+                            const std::size_t lo = i > kSmoothRadius ? i - kSmoothRadius : 0;
+                            const std::size_t hi = std::min(m, i + kSmoothRadius + 1);
+                            double sum = 0.0;
+                            for (std::size_t j = lo; j < hi; ++j) sum += smooth[j];
+                            finalVal[i] = sum / double(hi - lo);
+                        }
+
+                        const int minVal = (w >= 6 || hasNonEdge) ? 1 : 0;
+                        const std::size_t bitPos = kCalStartBit + std::size_t(w * 10);
+                        for (std::size_t i = 0; i < m; ++i) {
+                            const int outVal = std::clamp(int(std::lround(finalVal[i])), minVal, 1023);
+                            writeBits(validList[i], bitPos, 10, std::uint64_t(outVal));
+                        }
+                    }
+                }
+            }
+
+            // 2F. BIS-M clock reconstruction (16 bytes/CADU at offsets 6, 262, 518, 774).
+            // SatDump combines BIS-M's calendar date (frame[6..9], LE32 Moscow seconds) with
+            // MSU-MR's time-of-day (bytes 8..11); bit flips in frame[6..9] jump bism_day and
+            // trip SatDump's timestamp filter into black horizontal lines on Sun Angle.
+            {
+                const std::size_t numCadus = outCadu.size() / 1024;
+                const std::size_t totalBismBits = numCadus * 128;
+                auto bismLoc = [](std::size_t p, std::size_t& byteIdx, std::uint8_t& mask) {
+                    const std::size_t caduIdx = p >> 7;
+                    const std::size_t bitInCadu = p & 127;
+                    const std::size_t byteInCadu = bitInCadu >> 3;
+                    const std::size_t chunk = byteInCadu >> 2;
+                    const std::size_t offInChunk = byteInCadu & 3;
+                    byteIdx = caduIdx * 1024 + (6 + chunk * 256) + offInChunk;
+                    mask = std::uint8_t(0x80u >> (bitInCadu & 7));
+                };
+                auto readBismBit = [&](std::size_t p) -> std::uint32_t {
+                    std::size_t byteIdx = 0;
+                    std::uint8_t mask = 0;
+                    bismLoc(p, byteIdx, mask);
+                    return (outCadu[byteIdx] & mask) ? 1u : 0u;
+                };
+                auto writeBismBit = [&](std::size_t p, std::uint32_t bit) {
+                    std::size_t byteIdx = 0;
+                    std::uint8_t mask = 0;
+                    bismLoc(p, byteIdx, mask);
+                    if (bit) outCadu[byteIdx] |= mask;
+                    else outCadu[byteIdx] &= ~mask;
+                };
+                auto readBismByte = [&](std::size_t startBit) -> std::uint8_t {
+                    std::uint8_t v = 0;
+                    for (int b = 0; b < 8; ++b)
+                        v = std::uint8_t((v << 1) | readBismBit(startBit + std::size_t(b)));
+                    return v;
+                };
+                auto writeBismByte = [&](std::size_t startBit, std::uint8_t val) {
+                    for (int b = 0; b < 8; ++b)
+                        writeBismBit(startBit + std::size_t(b), (val >> (7 - b)) & 1u);
+                };
+                auto readBismU32Be = [&](std::size_t startBit) -> std::uint32_t {
+                    std::uint32_t v = 0;
+                    for (int b = 0; b < 32; ++b)
+                        v = (v << 1) | readBismBit(startBit + std::size_t(b));
+                    return v;
+                };
+                auto writeBismU32Be = [&](std::size_t startBit, std::uint32_t val) {
+                    for (int b = 0; b < 32; ++b)
+                        writeBismBit(startBit + std::size_t(b), (val >> (31 - b)) & 1u);
+                };
+
+                struct BismClockFrame {
+                    std::size_t startBit = 0;
+                    std::size_t caduIdx = 0;
+                    std::uint32_t rawClock = 0;
+                };
+                constexpr std::uint32_t kBismSync = 0x71DE2CD8u;
+                std::vector<BismClockFrame> bframes;
+                auto handleBismFrame = [&](std::size_t frameStart, std::size_t nonOverlapBits) {
+                    if (nonOverlapBits < 80) {
+                        if (nonOverlapBits >= 40) {
+                            const std::uint8_t t = readBismByte(frameStart + 32);
+                            if (t == 0 || t == 255) writeBismByte(frameStart + 32, 0x01);
+                        }
+                        return;
+                    }
+                    const std::uint8_t t = readBismByte(frameStart + 32);
+                    if (t != 0 && t != 255) return;
+                    const std::uint32_t rawClock =
+                        std::uint32_t(readBismByte(frameStart + 48)) |
+                        (std::uint32_t(readBismByte(frameStart + 56)) << 8) |
+                        (std::uint32_t(readBismByte(frameStart + 64)) << 16) |
+                        (std::uint32_t(readBismByte(frameStart + 72)) << 24);
+                    bframes.push_back({frameStart, frameStart >> 7, rawClock});
+                };
+
+                // Mirror SatDump's SimpleDeframer(0x71DE2CD8, 32, 88 * 8, 0, false).
+                std::uint32_t shifter = 0;
+                bool inFrame = false;
+                std::size_t frameStart = 0;
+                std::size_t bitsInFrame = 0;
+                for (std::size_t p = 0; p < totalBismBits; ++p) {
+                    shifter = (shifter << 1) | readBismBit(p);
+                    if (inFrame) {
+                        ++bitsInFrame;
+                        if (bitsInFrame == 704) {
+                            handleBismFrame(frameStart, 704);
+                            inFrame = false;
+                        }
+                    }
+                    if (shifter == kBismSync && p >= 31) {
+                        const std::size_t newStart = p - 31;
+                        if (inFrame) {
+                            const std::size_t nonOverlap = newStart >= frameStart ? (newStart - frameStart) : 0;
+                            handleBismFrame(frameStart, nonOverlap);
+                        }
+                        inFrame = true;
+                        frameStart = newStart;
+                        bitsInFrame = 32;
+                    }
+                }
+
+                if (bframes.size() >= 3) {
+                    const std::size_t n = bframes.size();
+                    constexpr double kSecPerCadu = 8192.0 / 665400.0;
+
+                    // Step A: largest +-3600 s cluster rejects corrupted upper clock bits.
+                    std::uint32_t clusterRef = bframes[0].rawClock;
+                    std::size_t bestCount = 0;
+                    for (std::size_t i = 0; i < n; ++i) {
+                        const std::int64_t ti = std::int64_t(bframes[i].rawClock);
+                        std::size_t cnt = 0;
+                        for (std::size_t j = 0; j < n; ++j) {
+                            if (std::abs(std::int64_t(bframes[j].rawClock) - ti) <= 3600)
+                                ++cnt;
+                        }
+                        if (cnt > bestCount) {
+                            bestCount = cnt;
+                            clusterRef = bframes[i].rawClock;
+                        }
+                    }
+
+                    std::vector<std::size_t> clusterIdx;
+                    clusterIdx.reserve(n);
+                    for (std::size_t i = 0; i < n; ++i) {
+                        if (std::abs(std::int64_t(bframes[i].rawClock) - std::int64_t(clusterRef)) <= 3600)
+                            clusterIdx.push_back(i);
+                    }
+
+                    // Step B: strict local inliers (+-10 s vs rolling CADU-adjusted median).
+                    std::vector<std::uint8_t> strictInlier(n, 0);
+                    std::vector<std::size_t> strictIdx;
+                    strictIdx.reserve(clusterIdx.size());
+                    std::vector<double> preds;
+                    preds.reserve(32);
+                    for (std::size_t ci = 0; ci < clusterIdx.size(); ++ci) {
+                        const std::size_t fi = clusterIdx[ci];
+                        const std::size_t lo = ci > 15 ? ci - 15 : 0;
+                        const std::size_t hi = std::min(clusterIdx.size(), ci + 16);
+                        preds.clear();
+                        for (std::size_t cj = lo; cj < hi; ++cj) {
+                            const std::size_t fj = clusterIdx[cj];
+                            const double dc = double(std::int64_t(bframes[fi].caduIdx) - std::int64_t(bframes[fj].caduIdx));
+                            preds.push_back(double(bframes[fj].rawClock) + dc * kSecPerCadu);
+                        }
+                        std::nth_element(preds.begin(), preds.begin() + long(preds.size() / 2), preds.end());
+                        const double localMed = preds[preds.size() / 2];
+                        if (std::abs(double(bframes[fi].rawClock) - localMed) <= 10.0) {
+                            strictInlier[fi] = 1u;
+                            strictIdx.push_back(fi);
+                        }
+                    }
+                    const auto& anchors = strictIdx.size() >= 3 ? strictIdx : clusterIdx;
+
+                    // Step C: rewrite corrupted clocks from up to 11 nearest strict anchors.
+                    if (!anchors.empty()) {
+                        std::vector<std::pair<std::int64_t, std::size_t>> dists;
+                        dists.reserve(anchors.size());
+                        for (std::size_t fi = 0; fi < n; ++fi) {
+                            dists.clear();
+                            for (std::size_t sj : anchors) {
+                                const std::int64_t d = std::abs(
+                                    std::int64_t(bframes[fi].caduIdx) - std::int64_t(bframes[sj].caduIdx));
+                                dists.emplace_back(d, sj);
+                            }
+                            const std::size_t k = std::min<std::size_t>(11, dists.size());
+                            if (k < dists.size())
+                                std::nth_element(dists.begin(), dists.begin() + long(k), dists.end());
+                            preds.clear();
+                            for (std::size_t idx = 0; idx < k; ++idx) {
+                                const std::size_t sj = dists[idx].second;
+                                const double dc = double(std::int64_t(bframes[fi].caduIdx) - std::int64_t(bframes[sj].caduIdx));
+                                preds.push_back(double(bframes[sj].rawClock) + dc * kSecPerCadu);
+                            }
+                            std::nth_element(preds.begin(), preds.begin() + long(preds.size() / 2), preds.end());
+                            const double expected = preds[preds.size() / 2];
+                            if (!strictInlier[fi] || std::abs(double(bframes[fi].rawClock) - expected) > 5.0) {
+                                const std::uint32_t cleanClock = std::uint32_t(
+                                    std::clamp<long long>(std::llround(expected), 0LL, 0xFFFFFFFFLL));
+                                const std::size_t sb = bframes[fi].startBit;
+                                writeBismByte(sb + 48, std::uint8_t(cleanClock & 0xFFu));
+                                writeBismByte(sb + 56, std::uint8_t((cleanClock >> 8) & 0xFFu));
+                                writeBismByte(sb + 64, std::uint8_t((cleanClock >> 16) & 0xFFu));
+                                writeBismByte(sb + 72, std::uint8_t((cleanClock >> 24) & 0xFFu));
+                            }
+                        }
+
+                        // Step D: ensure valid bism_day before the first MSU-MR line.
+                        std::size_t firstMsuCadu = numCadus;
+                        for (std::size_t r = 0; r < validRows; ++r) {
+                            if (!validRow[r]) continue;
+                            if (lineCaduSpans_[r].count > 0) {
+                                firstMsuCadu = caduSpans_[lineCaduSpans_[r].offset].caduBit / (1024 * 8);
+                                break;
+                            }
+                        }
+                        if (bframes[0].caduIdx > firstMsuCadu) {
+                            const std::size_t refIdx = anchors[0];
+                            const std::size_t refCadu = bframes[refIdx].caduIdx;
+                            const std::uint32_t refClock = bframes[refIdx].rawClock;
+                            std::size_t pos = bframes[0].startBit;
+                            while (pos >= 704) {
+                                pos -= 704;
+                                if ((pos >> 7) <= firstMsuCadu &&
+                                    std::popcount(readBismU32Be(pos) ^ kBismSync) <= 6) {
+                                    const double dc = double(std::int64_t(pos >> 7) - std::int64_t(refCadu));
+                                    const double earlyClock = double(refClock) + dc * kSecPerCadu;
+                                    const std::uint32_t cleanClock = std::uint32_t(
+                                        std::clamp<long long>(std::llround(earlyClock), 0LL, 0xFFFFFFFFLL));
+                                    writeBismU32Be(pos, kBismSync);
+                                    writeBismByte(pos + 32, 0x00);
+                                    writeBismByte(pos + 48, std::uint8_t(cleanClock & 0xFFu));
+                                    writeBismByte(pos + 56, std::uint8_t((cleanClock >> 8) & 0xFFu));
+                                    writeBismByte(pos + 64, std::uint8_t((cleanClock >> 16) & 0xFFu));
+                                    writeBismByte(pos + 72, std::uint8_t((cleanClock >> 24) & 0xFFu));
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1100,7 +1883,14 @@ void MsuMrReader::takeLine(const std::vector<std::uint8_t>& b, Imager& imager, i
         need -= take;
         if (need == 0) break;
     }
-    imager.addMeteorLine(slotPtr, t, weak, syncErrors, gap_, lineSpans);
+    std::array<std::uint8_t, 50> headerWeak{};
+    for (std::size_t byteIdx = 0; byteIdx < 50; ++byteIdx) {
+        std::uint8_t mask = 0;
+        for (int bit = 0; bit < 8; ++bit)
+            mask = std::uint8_t((mask << 1) | (weakBits_[pos_ + byteIdx * 8 + std::size_t(bit)] & 1u));
+        headerWeak[byteIdx] = mask;
+    }
+    imager.addMeteorLine(slotPtr, t, weak, syncErrors, gap_, lineSpans, headerWeak);
     ++serialVotes_[std::size_t(b[12] >> 4)];
     lastTime_ = t;
     ++lines_;
