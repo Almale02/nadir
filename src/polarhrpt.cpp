@@ -366,7 +366,24 @@ QStringList Imager::save(const QString& dir, const QString& stem) const {
 
     if (!cadu_.empty()) {
         std::vector<std::uint8_t> outCadu = cadu_;
+        bool isMeteorMsuMr = false;
+        std::uint8_t passBestB12 = 0;
+        double passDt = 0.15389;
+        bool hasBismAnchor = false;
+        std::size_t bismAnchorCadu = 0;
+        std::uint32_t bismAnchorClock = 0;
+        struct GapInsert {
+            std::size_t prevRow = 0;
+            std::size_t curRow = 0;
+            std::size_t missing = 0;
+            double tPrev = 0.0;
+            double tCur = 0.0;
+            std::array<std::uint16_t, 12> prevViews{};
+            std::array<std::uint16_t, 12> curViews{};
+        };
+        std::vector<GapInsert> gapInserts;
         if (!lineCaduSpans_.empty() && cleaned_[0].size() == times_.size() * std::size_t(width_)) {
+            isMeteorMsuMr = true;
             const std::size_t validRows = std::min(times_.size(), lineCaduSpans_.size());
             constexpr std::size_t kMeteorLineBits = 11850 * 8;
             auto expandRow = [&](std::size_t row, std::vector<std::size_t>& rowMap) {
@@ -496,6 +513,7 @@ QStringList Imager::save(const QString& dir, const QString& stem) const {
                     const auto& votes = cleanTotal > 0 ? cleanVotes : allVotes;
                     const std::uint8_t bestB12 = std::uint8_t(
                         std::distance(votes.begin(), std::max_element(votes.begin(), votes.end())));
+                    passBestB12 = bestB12;
                     for (std::size_t row = 0; row < validRows; ++row) {
                         if (!validRow[row]) continue;
                         writeByte(row, 12, bestB12);
@@ -504,6 +522,8 @@ QStringList Imager::save(const QString& dir, const QString& stem) const {
             }
 
             // 2C. Line timestamps (bytes 8..11, Moscow HH:MM:SS + frac/255): per-segment monotonic clock fit.
+            std::vector<double> rowOutTime(validRows, 0.0);
+            std::vector<std::uint8_t> rowHasTime(validRows, 0);
             {
                 std::vector<std::uint8_t> rawValid(validRows, 0);
                 std::vector<std::uint8_t> tsWeak(validRows, 0);
@@ -533,6 +553,7 @@ QStringList Imager::save(const QString& dir, const QString& stem) const {
                     std::nth_element(deltas.begin(), deltas.begin() + long(deltas.size() / 2), deltas.end());
                     dt = deltas[deltas.size() / 2];
                 }
+                passDt = dt;
 
                 constexpr long long kDayTicks = 86400LL * 255LL;
                 auto writeTimestamp = [&](std::size_t r, double tOut, bool hasPrev, long long& prevTicks) -> double {
@@ -556,186 +577,378 @@ QStringList Imager::save(const QString& dir, const QString& stem) const {
                 };
                 std::vector<SegClock> segClock(segments.size());
 
-                bool hasGlobalOut = false;
-                double prevGlobalOut = 0.0;
-
-                for (std::size_t si = 0; si < segments.size(); ++si) {
-                    const auto [segStart, segEnd] = segments[si];
-                    std::vector<std::size_t> cleanRows;
-                    std::vector<std::size_t> allSegValid;
-                    for (std::size_t r = segStart; r < segEnd; ++r) {
-                        if (!rawValid[r]) continue;
-                        allSegValid.push_back(r);
-                        if (!tsWeak[r]) cleanRows.push_back(r);
+                // Step 1: pass-wide unwrap reference modulo 86400 s.
+                std::vector<std::size_t> refCands;
+                for (std::size_t r = 0; r < validRows; ++r)
+                    if (validRow[r] && rawValid[r] && !tsWeak[r]) refCands.push_back(r);
+                if (refCands.size() < 10) {
+                    refCands.clear();
+                    for (std::size_t r = 0; r < validRows; ++r) {
+                        const bool goodSync = r < quality_.size() && quality_[r].syncErrors <= 2;
+                        if (validRow[r] && rawValid[r] && goodSync) refCands.push_back(r);
                     }
-                    if (allSegValid.empty()) continue;
-                    const auto& cands = cleanRows.size() >= 3 ? cleanRows : allSegValid;
-
-                    // Choose a reference time closest to the largest cluster modulo 86400 s.
-                    double tRef = rawSod[cands[0]];
-                    std::size_t bestCluster = 0;
-                    for (std::size_t i = 0; i < cands.size(); ++i) {
-                        std::size_t count = 0;
-                        const double ti = rawSod[cands[i]];
-                        for (std::size_t j = 0; j < cands.size(); ++j) {
-                            double diff = rawSod[cands[j]] - ti;
+                }
+                if (refCands.size() < 10) {
+                    refCands.clear();
+                    for (std::size_t r = 0; r < validRows; ++r)
+                        if (validRow[r] && rawValid[r]) refCands.push_back(r);
+                }
+                if (!refCands.empty()) {
+                    // Stride if huge so cluster scan stays O(1)-fast.
+                    const std::size_t step = std::max<std::size_t>(1, refCands.size() / 400);
+                    double passRef = rawSod[refCands[0]];
+                    std::size_t bestCnt = 0;
+                    for (std::size_t i = 0; i < refCands.size(); i += step) {
+                        const double ti = rawSod[refCands[i]];
+                        std::size_t cnt = 0;
+                        for (std::size_t j = 0; j < refCands.size(); j += step) {
+                            double diff = rawSod[refCands[j]] - ti;
                             while (diff > 43200.0) diff -= 86400.0;
                             while (diff < -43200.0) diff += 86400.0;
-                            if (std::abs(diff) <= 1800.0) ++count;
+                            if (std::abs(diff) <= 1800.0) ++cnt;
                         }
-                        if (count > bestCluster) {
-                            bestCluster = count;
-                            tRef = ti;
+                        if (cnt > bestCnt) {
+                            bestCnt = cnt;
+                            passRef = ti;
                         }
                     }
 
-                    std::vector<double> u(segEnd - segStart, 0.0);
-                    for (std::size_t r : allSegValid) {
+                    std::vector<double> uAll(validRows, 0.0);
+                    for (std::size_t r = 0; r < validRows; ++r) {
+                        if (!validRow[r] || !rawValid[r]) continue;
                         double v = rawSod[r];
-                        while (v - tRef > 43200.0) v -= 86400.0;
-                        while (v - tRef < -43200.0) v += 86400.0;
-                        u[r - segStart] = v;
+                        while (v - passRef > 43200.0) v -= 86400.0;
+                        while (v - passRef < -43200.0) v += 86400.0;
+                        uAll[r] = v;
                     }
 
-                    std::vector<double> intercepts;
-                    intercepts.reserve(cands.size());
-                    for (std::size_t r : cands)
-                        intercepts.push_back(u[r - segStart] - double(r - segStart) * dt);
-                    std::nth_element(intercepts.begin(),
-                                     intercepts.begin() + long(intercepts.size() / 2),
-                                     intercepts.end());
-                    double t0 = intercepts[intercepts.size() / 2];
-                    double segDt = dt;
+                    // Step 2: per-segment weighted MODE fit (resists asymmetric bit flips).
+                    constexpr double kSecPerCadu = 8192.0 / 665400.0;
+                    struct SegCand {
+                        bool hasFit = false;
+                        double t0 = 0.0;
+                        double segDt = 0.15389;
+                        double tStart = 0.0;
+                        double tEnd = 0.0;
+                        std::size_t startCadu = 0;
+                        std::size_t endCadu = 0;
+                        std::size_t modeCount = 0;
+                        std::size_t modeCleanCount = 0;
+                        int modeWeight = 0;
+                    };
+                    std::vector<SegCand> cand(segments.size());
+                    struct Pt {
+                        double intercept = 0.0;
+                        int weight = 0;
+                        bool clean = false;
+                    };
+                    std::vector<Pt> pts;
 
-                    // Refine (t0, segDt) with OLS on inliers.
-                    {
-                        double sumX = 0.0, sumY = 0.0, sumXX = 0.0, sumXY = 0.0;
-                        std::size_t nIn = 0;
-                        std::size_t minR = segEnd, maxR = segStart;
-                        for (std::size_t r : allSegValid) {
-                            const double x = double(r - segStart);
-                            const double y = u[r - segStart];
-                            if (std::abs(y - (t0 + x * dt)) <= 0.05) {
-                                sumX += x;
-                                sumY += y;
-                                sumXX += x * x;
-                                sumXY += x * y;
-                                ++nIn;
-                                minR = std::min(minR, r);
-                                maxR = std::max(maxR, r);
+                    for (std::size_t si = 0; si < segments.size(); ++si) {
+                        const auto [segStart, segEnd] = segments[si];
+                        std::size_t firstRow = segEnd, lastRow = segEnd;
+                        pts.clear();
+                        for (std::size_t r = segStart; r < segEnd; ++r) {
+                            if (!validRow[r] || lineCaduSpans_[r].count == 0) continue;
+                            if (firstRow == segEnd) firstRow = r;
+                            lastRow = r;
+                            if (!rawValid[r]) continue;
+                            const bool goodSync = r < quality_.size() && quality_[r].syncErrors <= 2;
+                            const bool clean = (!tsWeak[r]) || goodSync;
+                            const int weight = (!tsWeak[r] ? 4 : 1) + (goodSync ? 2 : 0);
+                            pts.push_back({uAll[r] - double(r - segStart) * dt, weight, clean});
+                        }
+                        if (firstRow == segEnd) continue;
+
+                        const auto& firstRange = lineCaduSpans_[firstRow];
+                        const auto& lastRange = lineCaduSpans_[lastRow];
+                        const auto& lastSpan = caduSpans_[lastRange.offset + lastRange.count - 1];
+                        cand[si].startCadu = caduSpans_[firstRange.offset].caduBit / 8192;
+                        cand[si].endCadu = (lastSpan.caduBit + lastSpan.length - 1) / 8192;
+                        if (pts.empty()) continue;
+
+                        std::sort(pts.begin(), pts.end(),
+                                  [](const Pt& a, const Pt& b) { return a.intercept < b.intercept; });
+                        std::size_t bestL = 0, bestR = 0;
+                        int bestWeight = -1;
+                        std::size_t bestCount = 0;
+                        std::size_t left = 0;
+                        int winWeight = 0;
+                        for (std::size_t right = 0; right < pts.size(); ++right) {
+                            winWeight += pts[right].weight;
+                            while (pts[right].intercept - pts[left].intercept > 0.10) {
+                                winWeight -= pts[left].weight;
+                                ++left;
+                            }
+                            const std::size_t winCount = right - left + 1;
+                            if (winWeight > bestWeight || (winWeight == bestWeight && winCount > bestCount)) {
+                                bestWeight = winWeight;
+                                bestCount = winCount;
+                                bestL = left;
+                                bestR = right;
                             }
                         }
-                        if (nIn >= 10 && maxR >= minR && (maxR - minR) >= 20) {
-                            const double dn = double(nIn);
-                            const double denom = dn * sumXX - sumX * sumX;
-                            if (std::abs(denom) > 1e-9) {
-                                const double slope = (dn * sumXY - sumX * sumY) / denom;
-                                if (slope >= 0.150 && slope <= 0.158) {
-                                    segDt = slope;
-                                    t0 = (sumY - segDt * sumX) / dn;
+
+                        double wSum = 0.0, wVal = 0.0;
+                        std::size_t cleanCnt = 0;
+                        for (std::size_t i = bestL; i <= bestR; ++i) {
+                            wSum += double(pts[i].weight);
+                            wVal += double(pts[i].weight) * pts[i].intercept;
+                            if (pts[i].clean) ++cleanCnt;
+                        }
+                        double t0 = wVal / wSum;
+                        double segDt = dt;
+
+                        // Refine (t0, segDt) with OLS on inliers.
+                        {
+                            double sumX = 0.0, sumY = 0.0, sumXX = 0.0, sumXY = 0.0;
+                            std::size_t nIn = 0;
+                            std::size_t minR = segEnd, maxR = segStart;
+                            for (std::size_t r = segStart; r < segEnd; ++r) {
+                                if (!validRow[r] || !rawValid[r]) continue;
+                                const double x = double(r - segStart);
+                                const double y = uAll[r];
+                                if (std::abs(y - (t0 + x * dt)) <= 0.05) {
+                                    sumX += x;
+                                    sumY += y;
+                                    sumXX += x * x;
+                                    sumXY += x * y;
+                                    ++nIn;
+                                    minR = std::min(minR, r);
+                                    maxR = std::max(maxR, r);
+                                }
+                            }
+                            if (nIn >= 10 && maxR >= minR && (maxR - minR) >= 20) {
+                                const double dn = double(nIn);
+                                const double denom = dn * sumXX - sumX * sumX;
+                                if (std::abs(denom) > 1e-9) {
+                                    const double slope = (dn * sumXY - sumX * sumY) / denom;
+                                    if (slope >= 0.150 && slope <= 0.158) {
+                                        segDt = slope;
+                                        t0 = (sumY - segDt * sumX) / dn;
+                                    }
                                 }
                             }
                         }
+
+                        cand[si].hasFit = true;
+                        cand[si].t0 = t0;
+                        cand[si].segDt = segDt;
+                        cand[si].tStart = t0 + double(firstRow - segStart) * segDt;
+                        cand[si].tEnd = t0 + double(lastRow - segStart) * segDt;
+                        cand[si].modeCount = bestCount;
+                        cand[si].modeCleanCount = cleanCnt;
+                        cand[si].modeWeight = bestWeight;
                     }
 
-                    // Align segment timeline forward relative to previous segment when close.
-                    if (hasGlobalOut) {
-                        while (t0 - prevGlobalOut < -43200.0) {
-                            t0 += 86400.0;
-                            for (std::size_t r : allSegValid) u[r - segStart] += 86400.0;
+                    // Step 3: cross-segment monotonic backbone (maximum-weight increasing chain DP).
+                    std::size_t maxModeCount = 0;
+                    for (const auto& c : cand)
+                        if (c.hasFit) maxModeCount = std::max(maxModeCount, c.modeCount);
+                    const std::size_t minAnchorCount = maxModeCount >= 2 ? 2 : 1;
+
+                    const std::size_t numSegs = segments.size();
+                    std::vector<int> dp(numSegs, -1);
+                    std::vector<int> parent(numSegs, -1);
+                    int bestDp = -1;
+                    std::size_t bestEnd = 0;
+
+                    for (std::size_t cur = 0; cur < numSegs; ++cur) {
+                        if (!cand[cur].hasFit || cand[cur].modeCount < minAnchorCount) continue;
+                        dp[cur] = cand[cur].modeWeight;
+                        const bool curStrong = cand[cur].modeCount >= 5 && cand[cur].modeCleanCount >= 3;
+                        for (std::size_t prev = 0; prev < cur; ++prev) {
+                            if (dp[prev] < 0) continue;
+                            const double minPhysDt =
+                                double(std::int64_t(cand[cur].startCadu) - std::int64_t(cand[prev].endCadu)) * kSecPerCadu;
+                            const double gap = cand[cur].tStart - cand[prev].tEnd;
+                            if (gap < std::max(0.05, minPhysDt - 1.0)) continue;
+                            const bool prevStrong = cand[prev].modeCount >= 5 && cand[prev].modeCleanCount >= 3;
+                            if (gap > std::max(60.0, minPhysDt + 60.0) && !(prevStrong && curStrong)) continue;
+                            if (dp[prev] + cand[cur].modeWeight > dp[cur]) {
+                                dp[cur] = dp[prev] + cand[cur].modeWeight;
+                                parent[cur] = int(prev);
+                            }
                         }
-                        while (t0 - prevGlobalOut > 43200.0) {
-                            t0 -= 86400.0;
-                            for (std::size_t r : allSegValid) u[r - segStart] -= 86400.0;
+                        if (dp[cur] > bestDp) {
+                            bestDp = dp[cur];
+                            bestEnd = cur;
                         }
                     }
 
-                    bool hasPrevSegOut = false;
-                    double firstSegOut = 0.0;
-                    double prevSegOut = 0.0;
-                    long long prevSegTicks = 0;
-                    for (std::size_t r = segStart; r < segEnd; ++r) {
-                        if (!validRow[r]) continue;
-                        const double tFit = t0 + double(r - segStart) * segDt;
-                        const double ur = u[r - segStart];
-                        const bool keepRaw =
-                            rawValid[r] &&
-                            std::abs(ur - tFit) <= 0.05 &&
-                            (!tsWeak[r] || std::abs(ur - tFit) <= 0.015) &&
-                            (!hasPrevSegOut || ur > prevSegOut);
-                        if (keepRaw) {
-                            prevSegOut = ur;
-                            prevSegTicks = std::llround(ur * 255.0);
-                        } else {
-                            const double tOut = (!hasPrevSegOut || tFit > prevSegOut) ? tFit : (prevSegOut + segDt);
-                            prevSegOut = writeTimestamp(r, tOut, hasPrevSegOut, prevSegTicks);
+                    std::vector<std::uint8_t> inBackbone(numSegs, 0);
+                    if (bestDp >= 0) {
+                        int idx = int(bestEnd);
+                        while (idx >= 0) {
+                            inBackbone[std::size_t(idx)] = 1u;
+                            idx = parent[std::size_t(idx)];
                         }
-                        if (!hasPrevSegOut) {
-                            firstSegOut = prevSegOut;
-                            hasPrevSegOut = true;
-                        }
-                    }
-                    if (hasPrevSegOut) {
-                        segClock[si] = {true, firstSegOut, prevSegOut};
-                        prevGlobalOut = prevSegOut;
-                        hasGlobalOut = true;
-                    }
-                }
-
-                // Fill segments that had zero valid raw timestamps using nearest clocked segments.
-                for (std::size_t si = 0; si < segments.size(); ++si) {
-                    if (segClock[si].valid) continue;
-                    const auto [segStart, segEnd] = segments[si];
-                    std::vector<std::size_t> segRows;
-                    for (std::size_t r = segStart; r < segEnd; ++r)
-                        if (validRow[r]) segRows.push_back(r);
-                    if (segRows.empty()) continue;
-
-                    std::size_t prevIdx = si;
-                    bool hasPrevIdx = false;
-                    while (prevIdx > 0) {
-                        --prevIdx;
-                        if (segClock[prevIdx].valid) {
-                            hasPrevIdx = true;
-                            break;
-                        }
-                    }
-                    std::size_t nextIdx = si + 1;
-                    bool hasNextIdx = false;
-                    while (nextIdx < segments.size()) {
-                        if (segClock[nextIdx].valid) {
-                            hasNextIdx = true;
-                            break;
-                        }
-                        ++nextIdx;
                     }
 
-                    double tBegin = 0.0;
-                    double stepDt = dt;
-                    if (hasPrevIdx && hasNextIdx && segClock[nextIdx].tStart > segClock[prevIdx].tEnd) {
-                        const double avail = segClock[nextIdx].tStart - segClock[prevIdx].tEnd;
-                        if (avail > double(segRows.size() + 1) * dt) {
-                            tBegin = segClock[prevIdx].tEnd + dt;
-                            stepDt = dt;
-                        } else {
-                            stepDt = avail / double(segRows.size() + 1);
-                            tBegin = segClock[prevIdx].tEnd + stepDt;
+                    for (std::size_t si = 0; si < numSegs; ++si) {
+                        if (!inBackbone[si]) continue;
+                        const auto [segStart, segEnd] = segments[si];
+                        const double t0 = cand[si].t0;
+                        const double segDt = cand[si].segDt;
+                        bool hasPrevSegOut = false;
+                        double firstSegOut = 0.0;
+                        double prevSegOut = 0.0;
+                        long long prevSegTicks = 0;
+                        for (std::size_t r = segStart; r < segEnd; ++r) {
+                            if (!validRow[r]) continue;
+                            const double tFit = t0 + double(r - segStart) * segDt;
+                            const double ur = uAll[r];
+                            const bool keepRaw =
+                                rawValid[r] &&
+                                std::abs(ur - tFit) <= 0.05 &&
+                                (!tsWeak[r] || std::abs(ur - tFit) <= 0.015) &&
+                                (!hasPrevSegOut || ur > prevSegOut);
+                            if (keepRaw) {
+                                prevSegOut = ur;
+                                prevSegTicks = std::llround(ur * 255.0);
+                            } else {
+                                const double tOut = (!hasPrevSegOut || tFit > prevSegOut) ? tFit : (prevSegOut + segDt);
+                                prevSegOut = writeTimestamp(r, tOut, hasPrevSegOut, prevSegTicks);
+                            }
+                            rowOutTime[r] = prevSegOut;
+                            rowHasTime[r] = 1u;
+                            if (!hasPrevSegOut) {
+                                firstSegOut = prevSegOut;
+                                hasPrevSegOut = true;
+                            }
                         }
-                    } else if (hasPrevIdx) {
-                        tBegin = segClock[prevIdx].tEnd + dt;
-                        stepDt = dt;
-                    } else if (hasNextIdx) {
-                        tBegin = segClock[nextIdx].tStart - double(segRows.size()) * dt;
-                        stepDt = dt;
-                    } else {
-                        continue;
+                        if (hasPrevSegOut)
+                            segClock[si] = {true, firstSegOut, prevSegOut};
                     }
 
-                    bool hasPrev = false;
-                    long long prevTicks = 0;
-                    for (std::size_t k = 0; k < segRows.size(); ++k) {
-                        writeTimestamp(segRows[k], tBegin + double(k) * stepDt, hasPrev, prevTicks);
-                        hasPrev = true;
+                    // Step 4: fill unanchored segments using physical CADU positions.
+                    std::size_t runStart = 0;
+                    while (runStart < numSegs) {
+                        if (segClock[runStart].valid) {
+                            ++runStart;
+                            continue;
+                        }
+                        std::size_t runEnd = runStart;
+                        while (runEnd < numSegs && !segClock[runEnd].valid) ++runEnd;
+
+                        bool hasPrevIdx = runStart > 0;
+                        std::size_t prevIdx = hasPrevIdx ? (runStart - 1) : 0;
+                        while (hasPrevIdx && !segClock[prevIdx].valid) {
+                            if (prevIdx == 0) { hasPrevIdx = false; break; }
+                            --prevIdx;
+                        }
+                        bool hasNextIdx = runEnd < numSegs;
+                        std::size_t nextIdx = runEnd;
+                        while (hasNextIdx && !segClock[nextIdx].valid) {
+                            if (++nextIdx >= numSegs) { hasNextIdx = false; break; }
+                        }
+
+                        struct UnanchSeg {
+                            std::size_t si = 0;
+                            std::vector<std::size_t> rows;
+                            std::size_t startCadu = 0;
+                            std::size_t endCadu = 0;
+                        };
+                        std::vector<UnanchSeg> run;
+                        std::size_t totalRunRows = 0;
+                        for (std::size_t si = runStart; si < runEnd; ++si) {
+                            const auto [segStart, segEnd] = segments[si];
+                            UnanchSeg u;
+                            u.si = si;
+                            for (std::size_t r = segStart; r < segEnd; ++r)
+                                if (validRow[r] && lineCaduSpans_[r].count > 0) u.rows.push_back(r);
+                            if (u.rows.empty()) continue;
+                            u.startCadu = cand[si].startCadu;
+                            u.endCadu = cand[si].endCadu;
+                            totalRunRows += u.rows.size();
+                            run.push_back(std::move(u));
+                        }
+
+                        if (!run.empty()) {
+                            if (hasPrevIdx && hasNextIdx && segClock[nextIdx].tStart > segClock[prevIdx].tEnd) {
+                                const double avail = segClock[nextIdx].tStart - segClock[prevIdx].tEnd;
+                                const double totalCaduSpan = std::max(
+                                    1.0, double(std::int64_t(cand[nextIdx].startCadu) - std::int64_t(cand[prevIdx].endCadu)));
+                                if (avail <= double(totalRunRows + 1) * dt) {
+                                    const double stepDt = avail / double(totalRunRows + 1);
+                                    double tCur = segClock[prevIdx].tEnd + stepDt;
+                                    bool hasPrev = false;
+                                    long long prevTicks = 0;
+                                    for (const auto& u : run) {
+                                        for (std::size_t r : u.rows) {
+                                            const double tWritten = writeTimestamp(r, tCur, hasPrev, prevTicks);
+                                            rowOutTime[r] = tWritten;
+                                            rowHasTime[r] = 1u;
+                                            hasPrev = true;
+                                            tCur += stepDt;
+                                        }
+                                    }
+                                } else {
+                                    double floorTime = segClock[prevIdx].tEnd;
+                                    std::size_t remRows = totalRunRows;
+                                    for (const auto& u : run) {
+                                        const double frac = std::clamp(
+                                            double(std::int64_t(u.startCadu) - std::int64_t(cand[prevIdx].endCadu)) / totalCaduSpan,
+                                            0.0, 1.0);
+                                        const double idealStart = segClock[prevIdx].tEnd + frac * avail;
+                                        const double maxStart = segClock[nextIdx].tStart - double(remRows) * dt;
+                                        const double tBegin = std::clamp(idealStart, floorTime + dt, std::max(floorTime + dt, maxStart));
+                                        bool hasPrev = false;
+                                        long long prevTicks = 0;
+                                        double lastWritten = floorTime;
+                                        for (std::size_t k = 0; k < u.rows.size(); ++k) {
+                                            lastWritten = writeTimestamp(u.rows[k], tBegin + double(k) * dt, hasPrev, prevTicks);
+                                            rowOutTime[u.rows[k]] = lastWritten;
+                                            rowHasTime[u.rows[k]] = 1u;
+                                            hasPrev = true;
+                                        }
+                                        floorTime = lastWritten;
+                                        remRows -= u.rows.size();
+                                    }
+                                }
+                            } else if (hasPrevIdx) {
+                                double floorTime = segClock[prevIdx].tEnd;
+                                std::size_t floorCadu = cand[prevIdx].endCadu;
+                                for (const auto& u : run) {
+                                    const double caduDt =
+                                        double(std::max<std::int64_t>(0, std::int64_t(u.startCadu) - std::int64_t(floorCadu))) * kSecPerCadu;
+                                    const double tBegin = floorTime + std::max(dt, caduDt);
+                                    bool hasPrev = false;
+                                    long long prevTicks = 0;
+                                    double lastWritten = floorTime;
+                                    for (std::size_t k = 0; k < u.rows.size(); ++k) {
+                                        lastWritten = writeTimestamp(u.rows[k], tBegin + double(k) * dt, hasPrev, prevTicks);
+                                        rowOutTime[u.rows[k]] = lastWritten;
+                                        rowHasTime[u.rows[k]] = 1u;
+                                        hasPrev = true;
+                                    }
+                                    floorTime = lastWritten;
+                                    floorCadu = u.endCadu;
+                                }
+                            } else if (hasNextIdx) {
+                                double ceilTime = segClock[nextIdx].tStart;
+                                std::size_t ceilCadu = cand[nextIdx].startCadu;
+                                for (std::size_t ri = run.size(); ri > 0; --ri) {
+                                    const auto& u = run[ri - 1];
+                                    const double caduDt =
+                                        double(std::max<std::int64_t>(0, std::int64_t(ceilCadu) - std::int64_t(u.endCadu))) * kSecPerCadu;
+                                    const double segEndT = ceilTime - std::max(dt, caduDt);
+                                    const double tBegin = segEndT - double(u.rows.size() - 1) * dt;
+                                    bool hasPrev = false;
+                                    long long prevTicks = 0;
+                                    for (std::size_t k = 0; k < u.rows.size(); ++k) {
+                                        const double tWritten = writeTimestamp(u.rows[k], tBegin + double(k) * dt, hasPrev, prevTicks);
+                                        rowOutTime[u.rows[k]] = tWritten;
+                                        rowHasTime[u.rows[k]] = 1u;
+                                        hasPrev = true;
+                                    }
+                                    ceilTime = rowOutTime[u.rows[0]];
+                                    ceilCadu = u.startCadu;
+                                }
+                            }
+                        }
+
+                        runStart = runEnd;
                     }
                 }
             }
@@ -1170,6 +1383,9 @@ QStringList Imager::save(const QString& dir, const QString& stem) const {
 
                     // Step C: rewrite corrupted clocks from up to 11 nearest strict anchors.
                     if (!anchors.empty()) {
+                        hasBismAnchor = true;
+                        bismAnchorCadu = bframes[anchors[0]].caduIdx;
+                        bismAnchorClock = bframes[anchors[0]].rawClock;
                         std::vector<std::pair<std::int64_t, std::size_t>> dists;
                         dists.reserve(anchors.size());
                         for (std::size_t fi = 0; fi < n; ++fi) {
@@ -1236,11 +1452,257 @@ QStringList Imager::save(const QString& dir, const QString& stem) const {
                     }
                 }
             }
+
+            // Detect segment-boundary gaps for the second gap-filled CADU export (no line-count cap).
+            if (segments.size() >= 2 && passDt > 0.0) {
+                auto readViews = [&](std::size_t row) -> std::array<std::uint16_t, 12> {
+                    std::array<std::uint16_t, 12> views{};
+                    constexpr std::size_t kCalStartBit = 35 * 8;
+                    for (int w = 0; w < 12; ++w)
+                        views[std::size_t(w)] = std::uint16_t(readBits(row, kCalStartBit + std::size_t(w * 10), 10));
+                    return views;
+                };
+                bool havePrevSegRow = false;
+                std::size_t prevSegLastRow = 0;
+                for (std::size_t si = 0; si < segments.size(); ++si) {
+                    const auto [segStart, segEnd] = segments[si];
+                    std::size_t firstValid = segEnd;
+                    std::size_t lastValid = segEnd;
+                    for (std::size_t r = segStart; r < segEnd; ++r) {
+                        if (!validRow[r] || lineCaduSpans_[r].count == 0) continue;
+                        if (firstValid == segEnd) firstValid = r;
+                        lastValid = r;
+                    }
+                    if (firstValid == segEnd) continue;
+                    if (havePrevSegRow && rowHasTime[prevSegLastRow] && rowHasTime[firstValid]) {
+                        const double gapSec = rowOutTime[firstValid] - rowOutTime[prevSegLastRow];
+                        if (gapSec > 0.0) {
+                            const long long missingLL = std::llround(gapSec / passDt) - 1;
+                            if (missingLL >= 1) {
+                                gapInserts.push_back({
+                                    prevSegLastRow,
+                                    firstValid,
+                                    static_cast<std::size_t>(missingLL),
+                                    rowOutTime[prevSegLastRow],
+                                    rowOutTime[firstValid],
+                                    readViews(prevSegLastRow),
+                                    readViews(firstValid),
+                                });
+                            }
+                        }
+                    }
+                    prevSegLastRow = lastValid;
+                    havePrevSegRow = true;
+                }
+            }
         }
         QSaveFile caduFile(QDir(dir).filePath(stem + QStringLiteral(".cadu")));
         if (caduFile.open(QIODevice::WriteOnly)) {
             caduFile.write(reinterpret_cast<const char*>(outCadu.data()), qint64(outCadu.size()));
             caduFile.commit();
+        }
+
+        // Second export: <stem>_GapFilled.cadu with synthetic black MSU-MR lines inserted at gaps.
+        if (isMeteorMsuMr) {
+            const std::uint8_t* gapData = outCadu.data();
+            std::size_t gapSize = outCadu.size();
+            std::vector<std::uint8_t> gapCadu;
+            if (!gapInserts.empty()) {
+                constexpr int kMsuStarts[4] = {22, 278, 534, 790};
+                constexpr int kMsuLens[4] = {238, 238, 238, 234};
+                constexpr int kBismOffsets[4] = {6, 262, 518, 774};
+                constexpr int kMtvzaOffsets[4] = {14, 270, 526, 782};
+                constexpr double kSecPerCadu = 8192.0 / 665400.0;
+                constexpr long long kDayTicks = 86400LL * 255LL;
+                constexpr std::uint8_t kMsuSyncBytes[8] = {0x02, 0x18, 0xA7, 0xA3, 0x92, 0xDD, 0x9A, 0xBF};
+
+                auto zeroMsuBitsInCadu = [&](std::uint8_t* cadu, std::size_t fromBit, std::size_t toBit) {
+                    if (fromBit >= toBit) return;
+                    for (int p = 0; p < 4; ++p) {
+                        const std::size_t rLo = std::size_t(kMsuStarts[p]) * 8;
+                        const std::size_t rHi = std::size_t(kMsuStarts[p] + kMsuLens[p]) * 8;
+                        const std::size_t lo = std::max(fromBit, rLo);
+                        const std::size_t hi = std::min(toBit, rHi);
+                        for (std::size_t b = lo; b < hi; ++b)
+                            cadu[b >> 3] &= std::uint8_t(~(0x80u >> (b & 7)));
+                    }
+                };
+                auto rowFirstBit = [&](std::size_t row) -> std::size_t {
+                    return caduSpans_[lineCaduSpans_[row].offset].caduBit;
+                };
+                auto rowEndBit = [&](std::size_t row) -> std::size_t {
+                    const auto& range = lineCaduSpans_[row];
+                    const auto& last = caduSpans_[range.offset + range.count - 1];
+                    return last.caduBit + last.length;
+                };
+
+                const std::size_t numCadus = outCadu.size() / 1024;
+                std::size_t extraBytes = 0;
+                for (const auto& g : gapInserts)
+                    extraBytes += ((g.missing * 11850 + 947) / 948) * 1024;
+                gapCadu.reserve(outCadu.size() + extraBytes);
+
+                std::size_t copiedCadu = 0;
+                std::size_t pendingZeroBeforeBit = 0;
+                auto appendRealCadu = [&](std::size_t cIdx) {
+                    const std::size_t off = gapCadu.size();
+                    gapCadu.insert(gapCadu.end(), outCadu.data() + cIdx * 1024, outCadu.data() + (cIdx + 1) * 1024);
+                    if (pendingZeroBeforeBit > 0) {
+                        zeroMsuBitsInCadu(gapCadu.data() + off, 0, pendingZeroBeforeBit);
+                        pendingZeroBeforeBit = 0;
+                    }
+                };
+
+                std::vector<std::uint8_t> synthLine(11850, 0);
+                std::memcpy(synthLine.data(), kMsuSyncBytes, 8);
+                synthLine[12] = passBestB12;
+                synthLine[13] = 0x01;  // Neither Analog (0x0F) nor Digital (0x00) TLM.
+
+                for (const auto& g : gapInserts) {
+                    const std::size_t endBitA = rowEndBit(g.prevRow);
+                    const std::size_t startBitB = rowFirstBit(g.curRow);
+                    if (endBitA == 0 || startBitB < endBitA) continue;
+                    const std::size_t cA = (endBitA - 1) / 8192;
+                    const std::size_t cB = startBitB / 8192;
+                    if (cA >= numCadus || cB >= numCadus) continue;
+
+                    while (copiedCadu <= cA && copiedCadu < numCadus)
+                        appendRealCadu(copiedCadu++);
+
+                    // Zero trailing MSU-MR bits in cA after prevRow finishes.
+                    const std::size_t tailFrom = endBitA - cA * 8192;
+                    if (tailFrom < 8192)
+                        zeroMsuBitsInCadu(gapCadu.data() + gapCadu.size() - 1024, tailFrom, 8192);
+
+                    // Allocate K synthetic CADUs carrying the g.missing black MSU-MR lines.
+                    const std::size_t kSynthCadus = (g.missing * 11850 + 947) / 948;
+                    const std::size_t synthBaseOffset = gapCadu.size();
+                    gapCadu.resize(synthBaseOffset + kSynthCadus * 1024, 0);
+                    for (std::size_t sc = 0; sc < kSynthCadus; ++sc) {
+                        std::uint8_t* dst = gapCadu.data() + synthBaseOffset + sc * 1024;
+                        dst[0] = 0x1A;
+                        dst[1] = 0xCF;
+                        dst[2] = 0xFC;
+                        dst[3] = 0x1D;
+                    }
+
+                    std::size_t synthCaduIdx = 0;
+                    int partIdx = 0;
+                    int partOff = 0;
+                    const double step = (g.tCur - g.tPrev) / double(g.missing + 1);
+                    long long prevTicks = std::llround(g.tPrev * 255.0);
+                    long long prevDay = static_cast<long long>(std::floor(g.tPrev / 86400.0));
+
+                    for (std::size_t k = 0; k < g.missing; ++k) {
+                        const double tk = g.tPrev + double(k + 1) * step;
+                        long long ticks = std::llround(tk * 255.0);
+                        if (ticks <= prevTicks) ticks = prevTicks + 1;
+                        prevTicks = ticks;
+                        const long long dayTicks = ((ticks % kDayTicks) + kDayTicks) % kDayTicks;
+                        const long long sec = dayTicks / 255;
+                        synthLine[8] = std::uint8_t(sec / 3600);
+                        synthLine[9] = std::uint8_t((sec % 3600) / 60);
+                        synthLine[10] = std::uint8_t(sec % 60);
+                        synthLine[11] = std::uint8_t(dayTicks % 255);
+
+                        // Linearly interpolate 12 x 10-bit calibration views into bytes 35..49.
+                        std::memset(synthLine.data() + 35, 0, 15);
+                        const double frac = double(k + 1) / double(g.missing + 1);
+                        for (int w = 0; w < 12; ++w) {
+                            const double interp = double(g.prevViews[std::size_t(w)]) +
+                                                  frac * (double(g.curViews[std::size_t(w)]) - double(g.prevViews[std::size_t(w)]));
+                            const int val = std::clamp(int(std::lround(interp)), 0, 1023);
+                            const std::size_t bitBase = 35 * 8 + std::size_t(w * 10);
+                            for (int j = 0; j < 10; ++j) {
+                                if ((val >> (9 - j)) & 1) {
+                                    const std::size_t bp = bitBase + std::size_t(j);
+                                    synthLine[bp >> 3] |= std::uint8_t(0x80u >> (bp & 7));
+                                }
+                            }
+                        }
+
+                        // Emit a synthetic BIS-M Type 0 frame if this gap crosses Moscow midnight.
+                        const long long curDay = static_cast<long long>(std::floor(double(ticks) / (255.0 * 86400.0)));
+                        if (hasBismAnchor && curDay > prevDay && synthCaduIdx + 6 <= kSynthCadus) {
+                            prevDay = curDay;
+                            std::array<std::uint8_t, 88> bismFrame{};
+                            bismFrame[0] = 0x71;
+                            bismFrame[1] = 0xDE;
+                            bismFrame[2] = 0x2C;
+                            bismFrame[3] = 0xD8;
+                            bismFrame[4] = 0x00;
+                            const double elapsed = (double(ticks) / 255.0 - g.tPrev) +
+                                                   double(std::int64_t(cA) - std::int64_t(bismAnchorCadu)) * kSecPerCadu;
+                            const std::uint32_t newClock = std::uint32_t(
+                                std::clamp<long long>(std::int64_t(bismAnchorClock) + std::llround(elapsed),
+                                                      0LL, 0xFFFFFFFFLL));
+                            bismFrame[6] = std::uint8_t(newClock & 0xFFu);
+                            bismFrame[7] = std::uint8_t((newClock >> 8) & 0xFFu);
+                            bismFrame[8] = std::uint8_t((newClock >> 16) & 0xFFu);
+                            bismFrame[9] = std::uint8_t((newClock >> 24) & 0xFFu);
+                            std::size_t bi = 0;
+                            for (std::size_t sc = 0; sc < 6 && bi < bismFrame.size(); ++sc) {
+                                std::uint8_t* dst = gapCadu.data() + synthBaseOffset + (synthCaduIdx + sc) * 1024;
+                                for (int chunk = 0; chunk < 4 && bi < bismFrame.size(); ++chunk) {
+                                    for (int j = 0; j < 4 && bi < bismFrame.size(); ++j)
+                                        dst[kBismOffsets[chunk] + j] = bismFrame[bi++];
+                                }
+                            }
+                        }
+
+                        // Copy 11,850 bytes of synthLine into synthetic CADU MSU-MR slots.
+                        std::size_t srcOff = 0;
+                        while (srcOff < synthLine.size()) {
+                            const int avail = kMsuLens[partIdx] - partOff;
+                            const std::size_t take = std::min<std::size_t>(std::size_t(avail), synthLine.size() - srcOff);
+                            std::uint8_t* dst = gapCadu.data() + synthBaseOffset + synthCaduIdx * 1024 +
+                                                std::size_t(kMsuStarts[partIdx] + partOff);
+                            std::memcpy(dst, synthLine.data() + srcOff, take);
+                            srcOff += take;
+                            partOff += int(take);
+                            if (partOff == kMsuLens[partIdx]) {
+                                partOff = 0;
+                                if (++partIdx == 4) {
+                                    partIdx = 0;
+                                    ++synthCaduIdx;
+                                }
+                            }
+                        }
+                    }
+
+                    // Preserve real BIS-M & MTVZA inside intermediate/shared boundary CADUs without stray MSU-MR bits.
+                    if (cA < cB) {
+                        while (copiedCadu < cB && copiedCadu < numCadus) {
+                            appendRealCadu(copiedCadu++);
+                            zeroMsuBitsInCadu(gapCadu.data() + gapCadu.size() - 1024, 0, 8192);
+                        }
+                        pendingZeroBeforeBit = startBitB - cB * 8192;
+                    } else {
+                        const std::size_t off = gapCadu.size();
+                        gapCadu.insert(gapCadu.end(), outCadu.data() + cA * 1024, outCadu.data() + (cA + 1) * 1024);
+                        std::uint8_t* dup = gapCadu.data() + off;
+                        for (int chunk = 0; chunk < 4; ++chunk) {
+                            std::memset(dup + kBismOffsets[chunk], 0, 4);
+                            std::memset(dup + kMtvzaOffsets[chunk], 0, 8);
+                        }
+                        zeroMsuBitsInCadu(dup, 0, startBitB - cB * 8192);
+                    }
+                }
+
+                while (copiedCadu < numCadus)
+                    appendRealCadu(copiedCadu++);
+                if (outCadu.size() > numCadus * 1024)
+                    gapCadu.insert(gapCadu.end(), outCadu.data() + numCadus * 1024, outCadu.data() + outCadu.size());
+
+                gapData = gapCadu.data();
+                gapSize = gapCadu.size();
+            }
+
+            QSaveFile gapFile(QDir(dir).filePath(stem + QStringLiteral("_GapFilled.cadu")));
+            if (gapFile.open(QIODevice::WriteOnly)) {
+                gapFile.write(reinterpret_cast<const char*>(gapData), qint64(gapSize));
+                gapFile.commit();
+            }
         }
     }
 
